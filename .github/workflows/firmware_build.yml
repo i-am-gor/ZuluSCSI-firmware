@@ -1,11 +1,13 @@
 name: Build ZuluSCSI Firmware
 on:
   push:
+    # Fork: builds run only for our own release tags and for the CI branch.
+    # Work happens on emu-ultra-bridge, which does not trigger a build.
+    # To run CI: git push origin emu-ultra-bridge:emu-ultra-ci
     tags:
-      - '**'
+      - 'emu-v*'
     branches:
-      - main
-      - LTS/V1.x
+      - emu-ultra-ci
     paths-ignore:
       - '**/*.md'
       - '**/*.txt'
@@ -190,7 +192,8 @@ jobs:
 
           
       - name: Upload Membrowse Data
-        if: github.event.repository.private == false
+        # Fork: upstream's memory-tracking service; no API key here.
+        if: false
         uses: membrowse/membrowse-action@v1
         with:
           elf: ".pio/build/${{ matrix.target }}/firmware.elf"
