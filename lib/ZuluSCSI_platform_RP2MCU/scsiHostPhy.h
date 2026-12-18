@@ -33,6 +33,15 @@ extern volatile int g_scsiHostPhyReset;
 // Release bus and pulse RST signal, initialize PHY to host mode.
 void scsiHostPhyReset(void);
 
+#ifdef CHOPWERK_BRIDGE
+// Initialize PHY to host mode without pulsing RST, for ChopWerk bridge mode.
+void scsiHostPhyInitNoReset(void);
+
+// Count falling edges on the SCSI RST input (bus reset asserted by anyone).
+void scsiHostPhyRstObserveInit(void);
+uint32_t scsiHostPhyRstSeenCount(void);
+#endif
+
 // Number of bus resets done by scsiHostPhyReset().
 // A bus reset returns all targets to 8-bit asynchronous transfers.
 uint32_t scsiHostPhyResetCount(void);

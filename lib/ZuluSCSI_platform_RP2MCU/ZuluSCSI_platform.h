@@ -153,6 +153,12 @@ uint8_t platform_no_sd_card_on_init_error_code();
 // Query whether initiator mode is enabled on targets with PLATFORM_HAS_INITIATOR_MODE
 bool platform_is_initiator_mode_enabled();
 
+#ifdef CHOPWERK_BRIDGE
+// ChopWerk bridge mode: initiator role entered by reboot flag, never drives RST
+bool platform_is_chopwerk_bridge_mode();
+void platform_request_chopwerk_bridge_reboot();
+#endif
+
 // Setup soft watchdog if supported
 void platform_reset_watchdog();
 

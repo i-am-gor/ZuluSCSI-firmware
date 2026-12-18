@@ -101,6 +101,9 @@ extern bool g_rebooting;
 static bool g_uf2_mode = false;
 const char *g_platform_name = PLATFORM_NAME;
 bool g_scsi_initiator = false;
+#ifdef CHOPWERK_BRIDGE
+static bool g_chopwerk_bridge_mode = false;
+#endif
 static uint32_t g_flash_chip_size = 0;
 static bool g_uart_initialized = false;
 static bool g_led_blinking = false;
@@ -131,6 +134,9 @@ typedef enum
     USB_INPUT_REBOOT_MSC,
     USB_INPUT_REBOOT_IMAGES_MSC,
     USB_INPUT_REBOOT_UF2,
+#ifdef CHOPWERK_BRIDGE
+    USB_INPUT_REBOOT_CHOPWERK_BRIDGE,
+#endif
     USB_INPUT_REBOOT,
     USB_INPUT_TOGGLE_DEBUG,
     USB_INPUT_LOG_TO_SD,
@@ -630,6 +636,21 @@ void platform_init()
     delay(10);
 #endif // HAS_DIP_SWITCHES
 
+#ifdef CHOPWERK_BRIDGE
+    // Bridge mode is entered by a reboot flag and overrides the DIP switch.
+    // scratch0 is only peeked here: the bootloader also runs platform_init()
+    // and would otherwise consume the flag before the application sees it.
+    // The application clears it in platform_late_init().
+    {
+        volatile uint32_t* scratch0 = (uint32_t *)(WATCHDOG_BASE + WATCHDOG_SCRATCH0_OFFSET);
+        if ((*scratch0 & REBOOT_PURPOSE_MASK) == REBOOT_INTO_CHOPWERK_BRIDGE_MAGIC_NUM)
+        {
+            g_chopwerk_bridge_mode = true;
+            g_scsi_initiator = true;
+        }
+    }
+#endif // CHOPWERK_BRIDGE
+
 #ifndef DISABLE_SWO
     /* Initialize logging to SWO pin (UART0) */
     gpio_conf(SWO_PIN,        GPIO_FUNC_UART,false,false, true,  false, true);
@@ -752,9 +773,23 @@ void platform_late_init()
 #if defined(HAS_DIP_SWITCHES) && defined(PLATFORM_HAS_INITIATOR_MODE)
     if (g_scsi_initiator == true)
     {
+#ifdef CHOPWERK_BRIDGE
+        if (g_chopwerk_bridge_mode)
+        {
+            // Consume the reboot flag now that we are known to be the application
+            volatile uint32_t* scratch0 = (uint32_t *)(WATCHDOG_BASE + WATCHDOG_SCRATCH0_OFFSET);
+            *scratch0 = 0;
+            logmsg("*************************************************************************");
+            logmsg("     ChopWerk bridge mode (entered by reboot flag, DIP ignored)          ");
+            logmsg("*************************************************************************");
+        }
+        else
+#endif
+        {
         logmsg("*************************************************************************");
         logmsg("     SCSI initiator mode enabled, expecting SCSI disks on the bus        ");
         logmsg("*************************************************************************");
+        }
         g_led_pwm.level_off = PLATFORM_LED_PWM_WRAP / PLATFORM_LED_PWM_INITIATOR_DIV;
     }
     else
@@ -957,6 +992,20 @@ bool platform_is_initiator_mode_enabled()
 {
     return g_scsi_initiator;
 }
+
+#ifdef CHOPWERK_BRIDGE
+bool platform_is_chopwerk_bridge_mode()
+{
+    return g_chopwerk_bridge_mode;
+}
+
+void platform_request_chopwerk_bridge_reboot()
+{
+    volatile uint32_t* scratch0 = (uint32_t *)(WATCHDOG_BASE + WATCHDOG_SCRATCH0_OFFSET);
+    *scratch0 = REBOOT_INTO_CHOPWERK_BRIDGE_MAGIC_NUM;
+    g_rebooting = true;
+}
+#endif // CHOPWERK_BRIDGE
 
 void platform_write_led(bool state)
 {
@@ -2301,6 +2350,15 @@ static usb_input_type_t serial_menu(menu_context_t context)
             case 'u':
                 input_type = USB_INPUT_REBOOT_UF2;
                 break;
+#ifdef CHOPWERK_BRIDGE
+            case 'B':
+            case 'b':
+                if (context == MENU_CONTEXT_TARGET_MAIN && !g_chopwerk_bridge_mode)
+                    input_type = USB_INPUT_REBOOT_CHOPWERK_BRIDGE;
+                else
+                    match_keyed = false;
+                break;
+#endif
             case 'D':
             case 'd':
                 input_type = USB_INPUT_TOGGLE_DEBUG;
@@ -2393,6 +2451,9 @@ static usb_input_type_t serial_menu(menu_context_t context)
                 "    'u' - reboot into the UF2 bootloader\r\n"
                 "    'l' - toggle logging to the SD Card, currently ", g_log_to_sd ? "on" : "off", "\r\n",
                 "    'd' - toggle all debug logging, currently ", g_log_debug ? "on" : "off", "\r\n",
+#ifdef CHOPWERK_BRIDGE
+                (context == MENU_CONTEXT_TARGET_MAIN && !g_chopwerk_bridge_mode) ? "    'b' - reboot into ChopWerk bridge mode\r\n" : "",
+#endif
                 (context == MENU_CONTEXT_TARGET_MAIN && g_enabled_eject_buttons & 1)   ? "    '1' - push function button 1 (eject, switch image)\r\n" : "",
                 (context == MENU_CONTEXT_TARGET_MAIN && g_enabled_cow_buttons & 1)     ? "    '1' - push function button 1 (cow init, currently " : "", (g_enabled_cow_buttons & 1) ? ((g_cow_button_state & 1) ? "enabled)\r\n" : "disabled)\r\n") : "",
                 (context == MENU_CONTEXT_TARGET_MAIN && g_enabled_eject_buttons & 2)   ? "    '2' - push function button 2 (eject, switch image)\r\n" : "",
@@ -2433,6 +2494,12 @@ static usb_input_type_t serial_menu(menu_context_t context)
                     g_uf2_mode = true;
                     g_rebooting = true;
                     break;
+#ifdef CHOPWERK_BRIDGE
+                case USB_INPUT_REBOOT_CHOPWERK_BRIDGE:
+                    logmsg("Rebooting into ChopWerk bridge mode");
+                    platform_request_chopwerk_bridge_reboot();
+                    break;
+#endif
                 case USB_INPUT_TOGGLE_DEBUG:
                     g_log_debug = !g_log_debug;
                     logmsg("Turning debug logging ", g_log_debug ? "on" : "off");
@@ -2534,6 +2601,11 @@ static usb_input_type_t serial_menu(menu_context_t context)
                 case USB_INPUT_REBOOT_UF2:
                     logmsg("Boot into the UF2 bootloader, press 'y' to engage or any key to clear");
                     break;
+#ifdef CHOPWERK_BRIDGE
+                case USB_INPUT_REBOOT_CHOPWERK_BRIDGE:
+                    logmsg("Boot into ChopWerk bridge mode, press 'y' to engage or any key to clear");
+                    break;
+#endif
                 case USB_INPUT_TOGGLE_DEBUG:
                     logmsg("Turn debug ", g_log_debug ? "off" : "on", ", press 'y' to engage or any key to clear");
                     break;

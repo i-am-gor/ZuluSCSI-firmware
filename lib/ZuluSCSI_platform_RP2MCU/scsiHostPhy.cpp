@@ -95,9 +95,62 @@ static inline void scsiHostSyncRearm()
     }
 }
 
+#ifdef CHOPWERK_BRIDGE
+// Same as scsiHostPhyReset() but never drives the RST line, for ChopWerk bridge mode.
+void scsiHostPhyInitNoReset(void)
+{
+    SCSI_RELEASE_OUTPUTS();
+    SCSI_ENABLE_INITIATOR();
+
+    g_scsiHostSyncActive = false;
+    g_scsiHostSelectedTarget = -1;
+    memset(g_scsiHostSyncAgreement, 0, sizeof(g_scsiHostSyncAgreement));
+    scsi_accel_host_init();
+
+    g_scsiHostPhyReset = false;
+}
+
+// Count falling edges (RST asserted on the bus) on SCSI_IN_RST.
+static volatile uint32_t g_scsiHostRstSeenCount;
+
+static void scsiHostRstIRQ(void)
+{
+    if (gpio_get_irq_event_mask(SCSI_IN_RST) & GPIO_IRQ_EDGE_FALL)
+    {
+        gpio_acknowledge_irq(SCSI_IN_RST, GPIO_IRQ_EDGE_FALL);
+        g_scsiHostRstSeenCount++;
+    }
+}
+
+void scsiHostPhyRstObserveInit(void)
+{
+    static bool initialized = false;
+    if (initialized)
+        return;
+    initialized = true;
+
+    gpio_add_raw_irq_handler(SCSI_IN_RST, scsiHostRstIRQ);
+    gpio_set_irq_enabled(SCSI_IN_RST, GPIO_IRQ_EDGE_FALL, true);
+    irq_set_enabled(IO_IRQ_BANK0, true);
+}
+
+uint32_t scsiHostPhyRstSeenCount(void)
+{
+    return g_scsiHostRstSeenCount;
+}
+#endif // CHOPWERK_BRIDGE
+
 // Release bus and pulse RST signal, initialize PHY to host mode.
 void scsiHostPhyReset(void)
 {
+#ifdef CHOPWERK_BRIDGE
+    if (platform_is_chopwerk_bridge_mode())
+    {
+        logmsg("RST suppressed in bridge mode");
+        scsiHostPhyInitNoReset();
+        return;
+    }
+#endif
     SCSI_RELEASE_OUTPUTS();
     SCSI_ENABLE_INITIATOR();
 
