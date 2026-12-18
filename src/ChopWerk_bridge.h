@@ -21,11 +21,44 @@
 **/
 
 // ChopWerk bridge mode: initiator role that never drives SCSI RST.
-// Step 1 only observes the bus.
+// Step 2: USB vendor interface and the Bulk-Only Transport state machine.
+// There is no SCSI bus activity yet; commands are answered locally or failed.
 
 #pragma once
 
 #ifdef CHOPWERK_BRIDGE
+
+#include <stdint.h>
+
+// Why a running command must be abandoned (design 4.6). Written from the USB
+// callbacks (and, for the watchdog, by the main loop); consumed by the main loop.
+enum BridgeAbortReason : uint8_t
+{
+  BRIDGE_ABORT_NONE = 0,
+  BRIDGE_ABORT_HOST_RESET,       // Bulk-Only Reset
+  BRIDGE_ABORT_USB_UNCONFIGURED, // bus reset or deconfiguration
+  BRIDGE_ABORT_USB_SUSPEND,      // cable pulled or host suspended
+  BRIDGE_ABORT_DEADLINE,
+  BRIDGE_ABORT_WATCHDOG,         // platform watchdog set g_scsiHostPhyReset
+  BRIDGE_ABORT_OVERRUN
+};
+
+// The one Bulk-Only Transport state field (design 4.3). Written only by the
+// transition function in ChopWerk_bridge.cpp, from the main loop. The USB
+// callbacks may read it (a single byte).
+enum BridgeBotState : uint8_t
+{
+  BRIDGE_BOT_UNCONFIGURED,
+  BRIDGE_BOT_IDLE,
+  BRIDGE_BOT_DATA_OUT,
+  BRIDGE_BOT_EXECUTE,
+  BRIDGE_BOT_ABORTING,
+  BRIDGE_BOT_DATA_IN,
+  BRIDGE_BOT_STATUS,
+  BRIDGE_BOT_HALTED,
+  BRIDGE_BOT_RESET_RECOVERY
+};
+extern volatile BridgeBotState g_bridgeBotState;
 
 // Initialize the initiator PHY without a bus reset and start RST observation
 void bridgeInit(void);
