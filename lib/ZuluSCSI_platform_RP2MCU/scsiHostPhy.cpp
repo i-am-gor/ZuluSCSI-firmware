@@ -114,7 +114,7 @@ void scsiHostPhyInitNoReset(void)
     g_scsiHostPhyReset = false;
 }
 
-// Count falling edges (RST asserted on the bus) on SCSI_IN_RST.
+// Count RST assertions seen on SCSI_IN_RST (falling edge, still asserted 2 us later).
 static volatile uint32_t g_scsiHostRstSeenCount;
 
 static void scsiHostRstIRQ(void)
@@ -122,7 +122,12 @@ static void scsiHostRstIRQ(void)
     if (gpio_get_irq_event_mask(SCSI_IN_RST) & GPIO_IRQ_EDGE_FALL)
     {
         gpio_acknowledge_irq(SCSI_IN_RST, GPIO_IRQ_EDGE_FALL);
-        g_scsiHostRstSeenCount++;
+        // A real RST lasts at least 25 us. Count the edge only if the line is
+        // still asserted shortly after it, so that a glitch does not end a
+        // connection (see bridgeWaitReq).
+        busy_wait_us(2);
+        if (SCSI_IN(RST))
+            g_scsiHostRstSeenCount++;
     }
 }
 
@@ -720,22 +725,26 @@ void scsiHostPhyRelease()
 
 static uint32_t g_bridgeIrqOffMaxUs;
 static uint64_t g_bridgeLastFeedUs;
-static uint64_t g_bridgeLastProbeUs;
+// RST count at the start of the current select. A different count later means
+// the bus was reset during the connection.
+static uint32_t g_bridgeRstAtSelect;
 
 uint32_t scsiHostPhyBridgeIrqOffMaxUs(void)
 {
     return g_bridgeIrqOffMaxUs;
 }
 
+// Driving BSY enables the status input buffer. While that buffer is disabled
+// REQ reads as asserted (see scsiHostPhyGetPhase), so nothing may read REQ or
+// the phase lines until the buffer has settled. Releasing BSY turns the same
+// pins back to reading BSY and SEL, which needs the same time.
+#define BRIDGE_BSY_SETTLE_US 2
+
 void scsiHostPhyBridgeRelease(void)
 {
     SCSI_RELEASE_OUTPUTS();
+    busy_wait_us(BRIDGE_BSY_SETTLE_US);
 }
-
-// Driving BSY enables the status input buffer. While that buffer is disabled
-// REQ reads as asserted (see scsiHostPhyGetPhase), so nothing may read REQ or
-// the phase lines until the buffer has settled.
-#define BRIDGE_BSY_SETTLE_US 2
 
 void scsiHostPhyBridgeDriveBsy(void)
 {
@@ -748,21 +757,9 @@ bool scsiHostPhyBridgeBsyAsserted(void)
     return SCSI_IN(BSY) && SCSI_IN(BSY);
 }
 
-bool scsiHostPhyBridgeProbeBsy(void)
+bool scsiHostPhyBridgeRstSinceSelect(void)
 {
-    SCSI_OUT(BSY, 0);
-    busy_wait_us(BRIDGE_BSY_SETTLE_US);
-    return scsiHostPhyBridgeBsyAsserted();
-}
-
-// Connected and driving BSY: look at the target's BSY. If it is gone, BSY stays
-// released (we never hold the bus ourselves), otherwise drive BSY again.
-static bool bridgeTargetOnline(void)
-{
-    if (!scsiHostPhyBridgeProbeBsy())
-        return false;
-    scsiHostPhyBridgeDriveBsy();
-    return true;
+    return g_scsiHostRstSeenCount != g_bridgeRstAtSelect;
 }
 
 static inline int bridgePhaseNow(void)
@@ -783,6 +780,8 @@ BridgeSelectResult scsiHostPhySelectPolite(uint8_t target_id, uint8_t initiator_
     bool selfTestFailed = false;
     uint32_t yieldWhy = 0, yieldData = 0;
     int yieldAt = 0;
+
+    g_bridgeRstAtSelect = g_scsiHostRstSeenCount;
 
     // Step 1: nothing driven (defensive; also makes the BSY / SEL pins read BSY / SEL)
     SCSI_RELEASE_OUTPUTS();
@@ -871,6 +870,12 @@ BridgeSelectResult scsiHostPhySelectPolite(uint8_t target_id, uint8_t initiator_
     bool answered = false;
     for (;;)
     {
+        if (g_scsiHostRstSeenCount != g_bridgeRstAtSelect)
+        {
+            // Bus reset during selection: let go at once. Reported as nobody answering.
+            SCSI_RELEASE_OUTPUTS();
+            return BRIDGE_SELECT_TIMEOUT;
+        }
         if (SCSI_IN(BSY) && SCSI_IN(BSY))
         {
             answered = true;
@@ -898,6 +903,11 @@ BridgeSelectResult scsiHostPhySelectPolite(uint8_t target_id, uint8_t initiator_
     // SCSI-2 selection abort: release the data lines, keep SEL for 200 us, look at BSY again
     SCSI_RELEASE_DATA_REQ();
     busy_wait_us(200);
+    if (g_scsiHostRstSeenCount != g_bridgeRstAtSelect)
+    {
+        SCSI_RELEASE_OUTPUTS();
+        return BRIDGE_SELECT_TIMEOUT;
+    }
     if (scsiHostPhyBridgeBsyAsserted())
     {
         scsiHostPhyBridgeDriveBsy();
@@ -908,14 +918,24 @@ BridgeSelectResult scsiHostPhySelectPolite(uint8_t target_id, uint8_t initiator_
     return BRIDGE_SELECT_TIMEOUT;
 }
 
-// Wait for REQ to reach the wanted level. Checks, in this order: abort word,
-// deadline, then (every 100 us, and only while waiting for REQ to assert) that the target still holds BSY. The watchdog
-// is fed only while under the deadline.
+// Wait for REQ to reach the wanted level. Checks, in this order: RST seen on
+// the bus since select (everything is released at once and nothing may be
+// driven again), abort word, deadline. BSY stays driven throughout: the board
+// never releases it mid-connection to look for the target, because after such
+// a release it could not tell the target's BSY from another initiator's. A
+// target that has gone is found by the deadline. The watchdog is fed only
+// while under the deadline.
 static BridgeXferResult bridgeWaitReq(bool want, uint64_t deadlineUs, const volatile uint32_t *abortWord)
 {
     uint32_t spins = 0;
     for (;;)
     {
+        if (g_scsiHostRstSeenCount != g_bridgeRstAtSelect)
+        {
+            SCSI_RELEASE_OUTPUTS();
+            return BRIDGE_XFER_BUS_FREE;
+        }
+
         if (abortWord && *abortWord != 0)
             return BRIDGE_XFER_ABORTED;
 
@@ -931,16 +951,6 @@ static BridgeXferResult bridgeWaitReq(bool want, uint64_t deadlineUs, const vola
             {
                 platform_reset_watchdog();
                 g_bridgeLastFeedUs = now;
-            }
-            // Probe only while waiting for REQ to assert. While waiting for REQ
-            // to release, ACK is asserted and BSY must stay driven: the probe
-            // would disable the control buffer in the middle of a handshake.
-            // The deadline bounds that wait.
-            if (want && now - g_bridgeLastProbeUs >= 100)
-            {
-                g_bridgeLastProbeUs = now;
-                if (!bridgeTargetOnline())
-                    return BRIDGE_XFER_BUS_FREE;
             }
         }
     }

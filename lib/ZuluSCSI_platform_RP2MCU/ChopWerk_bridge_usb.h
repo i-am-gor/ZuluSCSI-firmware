@@ -65,6 +65,9 @@ bool bridgeUsbConfigured(void);
 // opened, bus reset / deconfiguration, Bulk-Only Reset.
 uint32_t bridgeUsbGeneration(void);
 
+// Counts opens of the interface (each new configuration by a host)
+uint32_t bridgeUsbSessionCount(void);
+
 uint32_t bridgeUsbInputs(void);
 void bridgeUsbInputsClear(uint32_t mask);
 

@@ -64,7 +64,7 @@ enum BridgeXferResult
     BRIDGE_XFER_PHASE_CHANGED,    // REQ seen in another phase; no ACK was given
     BRIDGE_XFER_DEADLINE,
     BRIDGE_XFER_ABORTED,          // *abortWord became nonzero
-    BRIDGE_XFER_BUS_FREE          // target dropped BSY; BSY released by us
+    BRIDGE_XFER_BUS_FREE          // RST seen on the bus since select; everything released, drive nothing more
 };
 
 // Polite select of target_id with ATN asserted. No logging with interrupts off.
@@ -94,9 +94,9 @@ BridgeXferResult scsiHostPhyBridgeWrite(const uint8_t *buf, uint32_t n, uint32_t
 // Only valid while the board is NOT driving BSY: is anyone asserting BSY?
 bool scsiHostPhyBridgeBsyAsserted(void);
 
-// Release BSY for about 1 us and look. Returns true if BSY is still asserted
-// by the target. BSY is left RELEASED either way.
-bool scsiHostPhyBridgeProbeBsy(void);
+// Has RST been seen on the bus since the start of the last select? If so the
+// connection is over and nothing may be driven for it again.
+bool scsiHostPhyBridgeRstSinceSelect(void);
 
 // Drive BSY (needed to read the phase lines)
 void scsiHostPhyBridgeDriveBsy(void);

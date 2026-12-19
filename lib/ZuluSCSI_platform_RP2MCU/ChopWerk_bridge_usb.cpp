@@ -70,6 +70,7 @@
 
 static volatile uint32_t g_gen = 0;
 static volatile bool g_configured = false;
+static volatile uint32_t g_sessions = 0;
 static volatile uint32_t g_inputs = 0;
 static volatile uint32_t g_abort = BRIDGE_ABORT_NONE;
 static volatile uint32_t g_armTag[2] = {0, 0};
@@ -136,6 +137,7 @@ static uint16_t bridgeDrvOpen(uint8_t rhport, tusb_desc_interface_t const *itf, 
   // Opening does not arm a transfer; the state machine does that.
   g_itfNum = itf->bInterfaceNumber;
   g_gen = g_gen + 1;
+  g_sessions = g_sessions + 1;
   g_configured = true;
   return drv_len;
 }
@@ -311,6 +313,7 @@ void bridgeUsbInit(void)
 
 bool bridgeUsbConfigured(void) { return g_configured; }
 uint32_t bridgeUsbGeneration(void) { return g_gen; }
+uint32_t bridgeUsbSessionCount(void) { return g_sessions; }
 uint32_t bridgeUsbInputs(void) { return g_inputs; }
 
 void bridgeUsbInputsClear(uint32_t mask)

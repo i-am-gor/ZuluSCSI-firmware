@@ -61,13 +61,19 @@
 #define ASCQ_TARGET_STUCK 0x0A
 #define ASCQ_PROTOCOL 0x0B // addition to the design's table: unexpected phase or message from the target
 
-// Whole-command deadline including selection (design 4.4 item 6). Fixed for
-// step 3; the ini key BridgeCommandTimeoutMs comes in step 4. Below the Mac's 5 s.
+// Whole-command deadline including selection (design 4.4 item 6). Fixed: a
+// bridge board runs without an SD card, so there is no ini key. Below the Mac's 5 s.
 #define BRIDGE_COMMAND_TIMEOUT_MS 4000
 // Waits that end a connection (design 4.4, 4.6)
 #define BRIDGE_BUS_FREE_WAIT_US 250000
+// Unwind bounds (design 4.6 step 2, widened in step 4). A data phase can be as
+// long as BRIDGE_MAX_DATA and a target may be able to leave it only by having
+// it completed, so the unwind keeps answering while the target keeps asking:
+// the target gets BRIDGE_UNWIND_PHASE_US to assert each REQ, and the whole
+// answering loop is capped by time and by bytes.
 #define BRIDGE_UNWIND_PHASE_US 250000
-#define BRIDGE_UNWIND_MAX_BYTES 4096
+#define BRIDGE_UNWIND_TOTAL_US 4000000
+#define BRIDGE_UNWIND_MAX_BYTES (BRIDGE_MAX_DATA + 4096u)
 
 static_assert(sizeof(scsiDev.data) >= 65536, "bridge data buffer is scsiDev.data");
 
@@ -211,6 +217,35 @@ static uint8_t g_senseAscq[8];
 // Counters reported by GET BUS STATUS. The yield count counts "bus busy" and "yielded".
 static uint32_t g_yieldCount = 0;
 
+// Target allow-list (design 4.3). Device type per target ID, taken from the
+// last standard INQUIRY that completed through the bridge. Unknown until then,
+// and again after an INQUIRY to that ID fails or a selection to it times out.
+#define TARGET_TYPE_UNKNOWN 0xFF
+#define TARGET_TYPE_PROCESSOR 0x03
+static uint8_t g_targetType[8] = {TARGET_TYPE_UNKNOWN, TARGET_TYPE_UNKNOWN, TARGET_TYPE_UNKNOWN, TARGET_TYPE_UNKNOWN,
+                                  TARGET_TYPE_UNKNOWN, TARGET_TYPE_UNKNOWN, TARGET_TYPE_UNKNOWN, TARGET_TYPE_UNKNOWN};
+
+// Largest data phase completed so far, for the bench log
+static uint32_t g_largestTransfer = 0;
+
+// Bit per target ID: parity errors from that target already logged
+static uint8_t g_parityLogged = 0;
+
+// Forget every cached device type. Data commands are refused until the host
+// sends INQUIRY again.
+static void targetTypesForget(const char *why)
+{
+  bool any = false;
+  for (int i = 0; i < 8; i++)
+  {
+    if (g_targetType[i] != TARGET_TYPE_UNKNOWN)
+      any = true;
+    g_targetType[i] = TARGET_TYPE_UNKNOWN;
+  }
+  if (any)
+    logmsg("ChopWerk bridge: device types forgotten (", why, "), data commands refused until the next INQUIRY");
+}
+
 static uint8_t g_cbw[64] __attribute__((aligned(4)));
 static uint8_t g_csw[16] __attribute__((aligned(4)));
 
@@ -322,7 +357,8 @@ static bool busHoldRefresh(void)
   return false;
 }
 
-// Wait for the target to release BSY. The board drives nothing. Feeds the watchdog.
+// Wait for BSY to be released. The board drives nothing and never drives again
+// on the strength of what this returns. Feeds the watchdog.
 static bool bridgeWaitBusFree(uint32_t timeoutUs)
 {
   uint64_t end = time_us_64() + timeoutUs;
@@ -362,6 +398,7 @@ struct BridgeCmdResult
   bool haveStatus;
   uint8_t scsiStatus;
   uint32_t dataIn;
+  uint32_t dataOut;
   uint32_t parityErrors;
   int lastPhase;            // last phase seen, -1 none
   const char *what;
@@ -405,7 +442,8 @@ static bool cmdXferEnded(BridgeXferResult xr, const volatile uint32_t *abortWord
     }
     case BRIDGE_XFER_BUS_FREE:
     default:
-      cmdFailReleased(r, ASCQ_BUS_FREE, "unexpected bus free");
+      // RST was seen on the bus: the PHY has released everything
+      cmdFailReleased(r, ASCQ_BUS_FREE, "bus reset seen during the command");
       return true;
   }
 }
@@ -414,7 +452,8 @@ static bool cmdXferEnded(BridgeXferResult xr, const volatile uint32_t *abortWord
 // (DONE, FAILED) or a target is connected and botUnwindScsi() must run
 // (NEEDS_UNWIND, g_conn == CONN_SELECTED, or nothing connected for a pre-select abort).
 static void bridgeRunCommand(uint8_t target, const uint8_t *cdb, uint8_t cdbLen,
-                             uint8_t *buf, uint32_t bufMax, uint32_t timeoutMs, BridgeCmdResult *r)
+                             uint8_t *buf, uint32_t bufMax, const uint8_t *outBuf, uint32_t outLen,
+                             uint32_t timeoutMs, BridgeCmdResult *r)
 {
   memset(r, 0, sizeof(*r));
   r->lastPhase = -1;
@@ -521,6 +560,11 @@ static void bridgeRunCommand(uint8_t target, const uint8_t *cdb, uint8_t cdbLen,
         break;
 
       case DATA_IN:
+        if (!cmdSent)
+        {
+          cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "data phase before COMMAND");
+          return;
+        }
         if (r->dataIn >= bufMax)
         {
           // More data on offer than we may take: no ACK, unwind
@@ -551,23 +595,20 @@ static void bridgeRunCommand(uint8_t target, const uint8_t *cdb, uint8_t cdbLen,
 
         if (m == MSG_COMMAND_COMPLETE)
         {
-          // Release everything and let the target go to bus free
+          // The connection is over. Release everything and never drive again for
+          // this command: whoever holds BSY from here on may be another initiator.
           scsiHostPhyBridgeRelease();
-          if (bridgeWaitBusFree(BRIDGE_BUS_FREE_WAIT_US))
-          {
-            connSet(CONN_NONE, "command complete, bus free");
-            if (r->haveStatus)
-              r->outcome = CMD_DONE;
-            else
-            {
-              r->outcome = CMD_FAILED;
-              r->ascq = ASCQ_PROTOCOL;
-              r->what = "command complete without a STATUS phase";
-            }
-          }
+          bool const free = bridgeWaitBusFree(BRIDGE_BUS_FREE_WAIT_US);
+          connSet(CONN_NONE, free ? "command complete, bus free" : "command complete, BSY still asserted");
+          if (!free)
+            busHoldSet(BUS_HOLD_STUCK, "BSY still asserted after command complete");
+          if (r->haveStatus)
+            r->outcome = CMD_DONE;
           else
           {
-            cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "target held BSY after command complete");
+            r->outcome = CMD_FAILED;
+            r->ascq = ASCQ_PROTOCOL;
+            r->what = "command complete without a STATUS phase";
           }
           return;
         }
@@ -594,6 +635,12 @@ static void bridgeRunCommand(uint8_t target, const uint8_t *cdb, uint8_t cdbLen,
           atn = true;
           rejectPending = true;
         }
+        else if (m == 0x03 && (r->dataIn > 0 || r->dataOut > 0))
+        {
+          // RESTORE POINTERS after data has moved asks for a resend; the bridge cannot give one
+          cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "restore pointers after data moved");
+          return;
+        }
         else if (m == 0x02 || m == 0x03 || m == 0x08)
         {
           // SAVE DATA POINTER, RESTORE POINTERS, NO OPERATION: ignored
@@ -607,7 +654,25 @@ static void bridgeRunCommand(uint8_t target, const uint8_t *cdb, uint8_t cdbLen,
         break;
       }
 
-      default: // DATA_OUT (not expected in step 3) or a reserved phase
+      case DATA_OUT:
+        if (!cmdSent)
+        {
+          cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "data phase before COMMAND");
+          return;
+        }
+        if (r->dataOut >= outLen)
+        {
+          // The target wants more data than the host sent: nothing driven, no ACK, unwind
+          cmdUnwind(r, BRIDGE_ABORT_OVERRUN, ASCQ_TOO_LARGE, "target wants more data than the host sent");
+          return;
+        }
+        xr = scsiHostPhyBridgeWrite(outBuf + r->dataOut, outLen - r->dataOut, &n, DATA_OUT, deadline, abortWord,
+                                    false);
+        r->dataOut += n;
+        if (cmdXferEnded(xr, abortWord, r)) return;
+        break;
+
+      default: // a reserved phase
         cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "unexpected phase");
         return;
     }
@@ -616,9 +681,14 @@ static void bridgeRunCommand(uint8_t target, const uint8_t *cdb, uint8_t cdbLen,
 
 // ---------------------------------------------------------------------------
 // Unwind (design 4.6 steps 1-5). Runs from ABORTING and from RESET_RECOVERY.
-// Ignores the abort word: it is the abort. Own bounds: 250 ms and 4,096 bytes
-// for the answering loop, 250 ms for bus free. No RST. At the end every output
-// this board drives is released. Returns true if the target still holds BSY.
+// Ignores the abort word: it is the abort. It keeps answering REQ while the
+// target keeps asking, within BRIDGE_UNWIND_PHASE_US per REQ and
+// BRIDGE_UNWIND_TOTAL_US / BRIDGE_UNWIND_MAX_BYTES overall, then lets go of
+// everything and waits 250 ms for bus free. No RST.
+//
+// BSY has been driven without a break since selection (invariant of
+// CONN_SELECTED unless RST was seen), so the target is still the one that was
+// selected. This function never drives BSY itself. Returns true if BSY is still asserted at the end.
 // ---------------------------------------------------------------------------
 static bool botUnwindScsi(void)
 {
@@ -628,67 +698,80 @@ static bool botUnwindScsi(void)
     return false;
   }
 
-  bool freed = false;
   bool sentAbort = false;
+  bool complete = false;
+  bool lastWasStatus = false;
   uint32_t bytes = 0;
-  uint64_t const phaseEnd = time_us_64() + BRIDGE_UNWIND_PHASE_US;
+  uint64_t const hardEnd = time_us_64() + BRIDGE_UNWIND_TOTAL_US;
 
-  // Is the target still there? (Look with BSY released; never take the bus ourselves.)
-  if (!scsiHostPhyBridgeProbeBsy())
+  if (!scsiHostPhyBridgeRstSinceSelect())
   {
-    freed = true;
-  }
-  else
-  {
-    scsiHostPhyBridgeDriveBsy();
     scsiHostPhySetATN(true); // step 1
 
     // Steps 2 and 3
-    while (!sentAbort && bytes < BRIDGE_UNWIND_MAX_BYTES)
+    while (!sentAbort && !complete && bytes < BRIDGE_UNWIND_MAX_BYTES)
     {
-      int phase = 0;
-      BridgeXferResult xr = scsiHostPhyBridgeWaitPhase(&phase, phaseEnd, nullptr);
-      if (xr == BRIDGE_XFER_BUS_FREE) { freed = true; break; }
-      if (xr != BRIDGE_XFER_DONE) break;
+      uint64_t const now = time_us_64();
+      if (now >= hardEnd)
+        break;
+      uint64_t const phaseEnd = (hardEnd - now < BRIDGE_UNWIND_PHASE_US) ? hardEnd : now + BRIDGE_UNWIND_PHASE_US;
 
-      uint8_t b = 0;
+      int phase = 0;
       uint32_t n = 0;
-      if (phase == DATA_IN || phase == STATUS || phase == MESSAGE_IN)
+      BridgeXferResult xr = scsiHostPhyBridgeWaitPhase(&phase, phaseEnd, nullptr);
+      if (xr == BRIDGE_XFER_DONE)
       {
-        xr = scsiHostPhyBridgeRead(&b, 1, &n, phase, phaseEnd, nullptr, nullptr, false); // discard
+        uint8_t b = 0;
+        if (phase == DATA_IN || phase == STATUS || phase == MESSAGE_IN)
+        {
+          xr = scsiHostPhyBridgeRead(&b, 1, &n, phase, phaseEnd, nullptr, nullptr, false); // discard
+          // The target ignored ATN and finished the command: the connection is
+          // over. Only the message byte straight after the status byte counts;
+          // a zero inside some other message does not.
+          if (phase == MESSAGE_IN && n == 1 && b == MSG_COMMAND_COMPLETE && lastWasStatus)
+            complete = true;
+        }
+        else if (phase == DATA_OUT || phase == COMMAND)
+        {
+          // Pad. DATA OUT with 0xFF, so that the ID and length fields of a cut-off
+          // message go out of range instead of to zero; COMMAND with zeros (a zero
+          // CDB is TEST UNIT READY).
+          b = (phase == DATA_OUT) ? 0xFF : 0x00;
+          xr = scsiHostPhyBridgeWrite(&b, 1, &n, phase, phaseEnd, nullptr, false);
+        }
+        else if (phase == MESSAGE_OUT)
+        {
+          b = 0x06; // ABORT, ATN released before its ACK
+          xr = scsiHostPhyBridgeWrite(&b, 1, &n, MESSAGE_OUT, phaseEnd, nullptr, true);
+          if (n == 1) sentAbort = true;
+        }
+        else
+        {
+          break; // reserved phase: nothing to answer
+        }
+        bytes += n;
+        if (n == 1)
+          lastWasStatus = (phase == STATUS);
       }
-      else if (phase == DATA_OUT || phase == COMMAND)
-      {
-        xr = scsiHostPhyBridgeWrite(&b, 1, &n, phase, phaseEnd, nullptr, false); // zero pad
-      }
-      else if (phase == MESSAGE_OUT)
-      {
-        b = 0x06; // ABORT, ATN released before its ACK
-        xr = scsiHostPhyBridgeWrite(&b, 1, &n, MESSAGE_OUT, phaseEnd, nullptr, true);
-        if (n == 1) sentAbort = true;
-      }
-      else
-      {
-        break; // reserved phase: nothing to answer
-      }
-      bytes += n;
-      if (xr == BRIDGE_XFER_BUS_FREE) { freed = true; break; }
-      if (xr != BRIDGE_XFER_DONE && xr != BRIDGE_XFER_PHASE_CHANGED) break;
+
+      // Deadline (no REQ within the window) or RST seen: stop answering
+      if (xr != BRIDGE_XFER_DONE && xr != BRIDGE_XFER_PHASE_CHANGED)
+        break;
     }
   }
 
-  // Step 4: let go of everything and wait for the target to release BSY
+  // Step 4: let go of everything and wait for BSY to be released. Nothing is
+  // driven after this point.
   scsiHostPhyBridgeRelease();
-  if (!freed)
-    freed = bridgeWaitBusFree(BRIDGE_BUS_FREE_WAIT_US);
+  bool const freed = bridgeWaitBusFree(BRIDGE_BUS_FREE_WAIT_US);
 
   // Step 5
-  scsiHostPhyBridgeRelease();
   connSet(CONN_NONE, "unwind finished");
   if (!freed)
     busHoldSet(BUS_HOLD_STUCK, "BSY still asserted after the abort sequence");
   logmsg("ChopWerk bridge: unwound SCSI connection, ", (int)bytes, " bytes answered, abort message ",
-         sentAbort ? "sent" : "not sent", ", ", freed ? "bus free" : "TARGET STUCK");
+         sentAbort ? "sent" : "not sent", complete ? ", target completed the command" : "", ", ",
+         freed ? "bus free" : "BSY STILL ASSERTED");
   return !freed;
 }
 
@@ -716,31 +799,73 @@ static bool botRunOnBus(void)
 {
   uint8_t const id = cmd.lun & 7;
   uint8_t const op = cmd.cdb[0];
-  uint32_t const maxIn = (cmd.length < BRIDGE_MAX_DATA) ? cmd.length : BRIDGE_MAX_DATA;
+  // Host data, if any, is already in scsiDev.data (received in DATA_OUT). A
+  // command moves data one way only: device to host into the buffer, or host
+  // to device out of it, never both.
+  bool const out = !cmd.dirIn && cmd.length > 0;
+  uint32_t const maxIn = out ? 0 : ((cmd.length < BRIDGE_MAX_DATA) ? cmd.length : BRIDGE_MAX_DATA);
+  uint32_t const outLen = out ? cmd.length : 0;
 
   BridgeCmdResult r;
   uint32_t t0 = millis();
-  bridgeRunCommand(id, cmd.cdb, cmd.cdbLen, scsiDev.data, maxIn, BRIDGE_COMMAND_TIMEOUT_MS, &r);
+  bridgeRunCommand(id, cmd.cdb, cmd.cdbLen, scsiDev.data, maxIn, scsiDev.data, outLen, BRIDGE_COMMAND_TIMEOUT_MS, &r);
   uint32_t ms = millis() - t0;
 
   if (r.yielded)
     g_yieldCount++;
 
   dbgmsg("ChopWerk bridge: target ", (int)id, " opcode ", (int)op, " outcome ", (int)r.outcome,
-         " scsi status ", r.haveStatus ? (int)r.scsiStatus : -1, " bytes ", r.dataIn,
+         " scsi status ", r.haveStatus ? (int)r.scsiStatus : -1, " bytes in ", r.dataIn, " out ", r.dataOut,
          " parity errors ", r.parityErrors, " ", ms, " ms, interrupts-off max ",
          scsiHostPhyBridgeIrqOffMaxUs(), " us");
 
+  if (r.parityErrors > 0 && !(g_parityLogged & (1u << id)))
+  {
+    g_parityLogged |= (1u << id);
+    logmsg("ChopWerk bridge: ", r.parityErrors, " parity error(s) from target ", (int)id,
+           " in one command, data delivered anyway (logged once per target)");
+  }
+
+  // Allow-list bookkeeping. A standard INQUIRY (EVPD clear) sets the type when it
+  // completes with GOOD status and peripheral qualifier 0; any other ending of
+  // it, or a selection timeout or a bus reset during any command, makes the type unknown again.
+  uint8_t const oldType = g_targetType[id];
+  if (op == 0x12 && (cmd.cdb[1] & 0x01) == 0)
+  {
+    if (r.outcome == CMD_DONE && r.scsiStatus == 0 && r.dataIn >= 1 && (scsiDev.data[0] & 0xE0) == 0)
+      g_targetType[id] = scsiDev.data[0] & 0x1F;
+    else
+      g_targetType[id] = TARGET_TYPE_UNKNOWN;
+  }
+  else if (r.outcome != CMD_DONE && (r.ascq == ASCQ_SEL_TIMEOUT || r.ascq == ASCQ_BUS_FREE))
+  {
+    g_targetType[id] = TARGET_TYPE_UNKNOWN;
+  }
+  if (g_targetType[id] != oldType)
+  {
+    if (g_targetType[id] == TARGET_TYPE_UNKNOWN)
+      logmsg("ChopWerk bridge: target ", (int)id, " device type no longer known, data commands refused");
+    else
+      logmsg("ChopWerk bridge: target ", (int)id, " device type ", (int)g_targetType[id],
+             (g_targetType[id] == TARGET_TYPE_PROCESSOR) ? ", data commands allowed" : ", data commands refused");
+  }
+
   if (r.outcome == CMD_DONE)
   {
+    uint32_t const moved = out ? r.dataOut : r.dataIn;
     cmd.status = CSW_STATUS_GOOD;
     cmd.inCount = r.dataIn;
-    cmd.residue = cmd.length - r.dataIn;
+    cmd.residue = cmd.length - moved;
     if (op == 0x12 && r.dataIn > 0 && !(g_inquiryLogged & (1u << id)))
     {
       g_inquiryLogged |= (1u << id);
       logmsg("ChopWerk bridge: first INQUIRY to target ", (int)id, ": device type ", (int)(scsiDev.data[0] & 0x1F),
              " parity errors ", r.parityErrors);
+    }
+    if (moved > g_largestTransfer)
+    {
+      g_largestTransfer = moved;
+      logmsg("ChopWerk bridge: largest transfer so far ", moved, " bytes, opcode ", (int)op, out ? " OUT" : " IN", ", ", ms, " ms");
     }
     return false;
   }
@@ -798,6 +923,13 @@ static bool botExecute(void)
     return false;
   }
 
+  // GET BUS STATUS is the bridge's own command and never reaches the bus
+  if (op == 0xF0)
+  {
+    botFail(ASCQ_NOT_ALLOWED);
+    return false;
+  }
+
   if (op == 0x03 && inOk && g_senseAscq[id] != 0)
   {
     fillSense(SENSE_KEY_ABORTED_COMMAND, SENSE_ASC_BRIDGE, g_senseAscq[id]);
@@ -806,14 +938,52 @@ static bool botExecute(void)
     return false;
   }
 
-  // Step 3: INQUIRY, TEST UNIT READY and REQUEST SENSE (6-byte CDBs, device to host
-  // or no data) go to the bus, to any ID but the bridge's own. Everything else
-  // fails without touching the bus; host data, if any, was received and is discarded.
-  if ((op == 0x12 || op == 0x00 || op == 0x03) && id != BRIDGE_SCSI_ID && inOk && cmd.cdbLen == 6)
-    return botRunOnBus();
+  // A standard INQUIRY (6-byte CDB, device to host or no data) goes to any ID
+  // but the bridge's own. Every other command goes only to a target whose
+  // INQUIRY, seen through the bridge, reported device type processor (design
+  // 4.3 allow-list: no disk I/O in this phase; SMDI SEND and RECEIVE share
+  // opcodes with disk WRITE and READ, so an opcode filter cannot do it).
+  // Anything else fails without touching the bus; host data, if any, was
+  // received and is discarded.
+  if (id == BRIDGE_SCSI_ID)
+  {
+    logmsg("ChopWerk bridge: command to the bridge's own ID refused");
+    botFail(ASCQ_NOT_ALLOWED);
+    return false;
+  }
 
-  botFail(ASCQ_NOT_ALLOWED);
-  return false;
+  // To an ID whose device type is not known to be processor, only a standard
+  // 6-byte INQUIRY (EVPD clear) goes to the bus. TEST UNIT READY and REQUEST SENSE can
+  // consume sense data that a disk holds for another initiator, so they are
+  // treated like every other command.
+  bool const inquiry = (op == 0x12) && inOk && cmd.cdbLen == 6 && (cmd.cdb[1] & 0x01) == 0;
+  if (!inquiry && g_targetType[id] != TARGET_TYPE_PROCESSOR)
+  {
+    logmsg("ChopWerk bridge: target ", (int)id, " opcode ", (int)op, " refused: ",
+           (g_targetType[id] == TARGET_TYPE_UNKNOWN) ? "device type not known, send INQUIRY first"
+                                                     : "device type is not processor");
+    botFail(ASCQ_NOT_ALLOWED);
+    return false;
+  }
+
+  // SEND (0x0A) and RECEIVE (0x08) must be 6-byte CDBs, and the 24-bit length in the CDB
+  // must equal the USB transfer length, and the direction must fit, so the
+  // target never asks for more data than the host sent nor offers more than
+  // the host will take.
+  if (op == 0x0A || op == 0x08)
+  {
+    uint32_t const cdbLength = ((uint32_t)cmd.cdb[2] << 16) | ((uint32_t)cmd.cdb[3] << 8) | cmd.cdb[4];
+    bool const dirOk = (cmd.length == 0) || ((op == 0x0A) ? !cmd.dirIn : cmd.dirIn);
+    if (cmd.cdbLen != 6 || cdbLength != cmd.length || !dirOk)
+    {
+      logmsg("ChopWerk bridge: target ", (int)id, " opcode ", (int)op, " refused: CDB length ", cdbLength,
+             " against USB transfer length ", cmd.length, cmd.dirIn ? " IN" : " OUT");
+      botFail(ASCQ_NOT_ALLOWED);
+      return false;
+    }
+  }
+
+  return botRunOnBus();
 }
 
 // ---------------------------------------------------------------------------
@@ -922,8 +1092,7 @@ static bool botStep(void)
     }
     return botGo(BRIDGE_BOT_UNCONFIGURED, "usb deconfigured");
   }
-  if (configured && st == BRIDGE_BOT_UNCONFIGURED)
-    return botGo(BRIDGE_BOT_IDLE, "usb configured");
+  if (configured && st == BRIDGE_BOT_UNCONFIGURED) return botGo(BRIDGE_BOT_IDLE, "usb configured");
 
   uint32_t const in = bridgeUsbInputs();
 
@@ -1122,6 +1291,7 @@ void bridgeInit(void)
 void bridgeMainLoop(void)
 {
   static uint32_t last_rst_count = 0;
+  static uint32_t last_sessions = 0;
   static uint32_t last_idle_log = 0;
 
   // The platform watchdog sets this after 15 s without a feed. Convert it to
@@ -1138,6 +1308,15 @@ void bridgeMainLoop(void)
   {
     last_rst_count = rst_count;
     logmsg("ChopWerk bridge: RST seen on bus, count ", (int)rst_count);
+    targetTypesForget("RST seen on the bus");
+  }
+
+  uint32_t const sessions = bridgeUsbSessionCount();
+  if (sessions != last_sessions)
+  {
+    // A new USB session starts with no device types known
+    last_sessions = sessions;
+    targetTypesForget("new USB session");
   }
 
   if (g_bridgeInitialised)
