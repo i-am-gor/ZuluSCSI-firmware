@@ -20,9 +20,9 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
 **/
 
-// ChopWerk bridge mode: initiator role that never drives SCSI RST.
-// Step 2: USB vendor interface and the Bulk-Only Transport state machine.
-// There is no SCSI bus activity yet; commands are answered locally or failed.
+// ChopWerk bridge mode: initiator role that never drives SCSI RST, selected
+// by the INITIATOR DIP switch. USB vendor interface, Bulk-Only Transport
+// state machine and the SCSI command runner.
 
 #pragma once
 
@@ -40,7 +40,8 @@ enum BridgeAbortReason : uint8_t
   BRIDGE_ABORT_USB_SUSPEND,      // cable pulled or host suspended
   BRIDGE_ABORT_DEADLINE,
   BRIDGE_ABORT_WATCHDOG,         // platform watchdog set g_scsiHostPhyReset
-  BRIDGE_ABORT_OVERRUN
+  BRIDGE_ABORT_OVERRUN,
+  BRIDGE_ABORT_PROTOCOL          // unexpected phase or message from the target
 };
 
 // The one Bulk-Only Transport state field (design 4.3). Written only by the
@@ -59,6 +60,9 @@ enum BridgeBotState : uint8_t
   BRIDGE_BOT_RESET_RECOVERY
 };
 extern volatile BridgeBotState g_bridgeBotState;
+
+// Bridge's own SCSI ID (decision D3). A command addressed to it never goes anywhere.
+#define BRIDGE_SCSI_ID 6
 
 // Initialize the initiator PHY without a bus reset and start RST observation
 void bridgeInit(void);

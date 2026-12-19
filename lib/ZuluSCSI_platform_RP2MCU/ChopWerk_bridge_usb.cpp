@@ -334,6 +334,11 @@ BridgeAbortReason bridgeUsbAbortTake(void)
   return (BridgeAbortReason) r;
 }
 
+const volatile uint32_t *bridgeUsbAbortWord(void)
+{
+  return &g_abort;
+}
+
 void bridgeUsbDropArmed(void)
 {
   uint32_t irq = save_and_disable_interrupts();

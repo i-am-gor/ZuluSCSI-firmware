@@ -40,7 +40,71 @@ void scsiHostPhyInitNoReset(void);
 // Count falling edges on the SCSI RST input (bus reset asserted by anyone).
 void scsiHostPhyRstObserveInit(void);
 uint32_t scsiHostPhyRstSeenCount(void);
-#endif
+
+#ifdef __cplusplus
+// ---- ChopWerk bridge: polite select and byte-wise handshake primitives ----
+// None of these use the PIO accelerated path or g_scsiHostPhyReset, and none
+// ever drive RST. Pin facts (design F6): the BSY / SEL inputs share pins with
+// MSG / CD. They read BSY / SEL only while the board is NOT driving BSY, and
+// MSG / CD only while it IS. So during a connection the board drives BSY, and
+// "is the target still there" needs a short release of BSY to look.
+
+enum BridgeSelectResult
+{
+    BRIDGE_SELECT_SELECTED,       // target answered; board drives BSY, ATN asserted
+    BRIDGE_SELECT_BUS_BUSY,       // BSY or SEL seen asserted; nothing was driven
+    BRIDGE_SELECT_YIELDED,        // other activity seen after our BSY; released again
+    BRIDGE_SELECT_TIMEOUT,        // nobody answered; all outputs released
+    BRIDGE_SELECT_SELECTED_LATE   // answered during the abort procedure; connected, caller must unwind
+};
+
+enum BridgeXferResult
+{
+    BRIDGE_XFER_DONE,
+    BRIDGE_XFER_PHASE_CHANGED,    // REQ seen in another phase; no ACK was given
+    BRIDGE_XFER_DEADLINE,
+    BRIDGE_XFER_ABORTED,          // *abortWord became nonzero
+    BRIDGE_XFER_BUS_FREE          // target dropped BSY; BSY released by us
+};
+
+// Polite select of target_id with ATN asserted. No logging with interrupts off.
+BridgeSelectResult scsiHostPhySelectPolite(uint8_t target_id, uint8_t initiator_id);
+
+// Longest time interrupts were off in scsiHostPhySelectPolite(), microseconds
+uint32_t scsiHostPhyBridgeIrqOffMaxUs(void);
+
+// Wait for REQ, then report the phase (SCSI_PHASE values, 0..7).
+BridgeXferResult scsiHostPhyBridgeWaitPhase(int *phase, uint64_t deadlineUs, const volatile uint32_t *abortWord);
+
+// Read up to max bytes in the expected phase (target to initiator). *count is
+// the exact number of bytes acknowledged. Parity errors are counted, the byte
+// is still delivered. atnBeforeLastAck asserts ATN after ACK is asserted and
+// before it is released on the last byte. ACK is released on every return.
+BridgeXferResult scsiHostPhyBridgeRead(uint8_t *buf, uint32_t max, uint32_t *count, int expectedPhase,
+                                       uint64_t deadlineUs, const volatile uint32_t *abortWord,
+                                       uint32_t *parityErrors, bool atnBeforeLastAck);
+
+// Write n bytes in the expected phase (initiator to target). releaseAtnBeforeLastAck
+// releases ATN before ACK is asserted on the last byte. ACK and the data lines
+// are released on every return.
+BridgeXferResult scsiHostPhyBridgeWrite(const uint8_t *buf, uint32_t n, uint32_t *count, int expectedPhase,
+                                        uint64_t deadlineUs, const volatile uint32_t *abortWord,
+                                        bool releaseAtnBeforeLastAck);
+
+// Only valid while the board is NOT driving BSY: is anyone asserting BSY?
+bool scsiHostPhyBridgeBsyAsserted(void);
+
+// Release BSY for about 1 us and look. Returns true if BSY is still asserted
+// by the target. BSY is left RELEASED either way.
+bool scsiHostPhyBridgeProbeBsy(void);
+
+// Drive BSY (needed to read the phase lines)
+void scsiHostPhyBridgeDriveBsy(void);
+
+// Release every output this board drives: data, parity, ATN, ACK, SEL, BSY (REQ, RST lines are only set inactive)
+void scsiHostPhyBridgeRelease(void);
+#endif // __cplusplus
+#endif // CHOPWERK_BRIDGE
 
 // Number of bus resets done by scsiHostPhyReset().
 // A bus reset returns all targets to 8-bit asynchronous transfers.

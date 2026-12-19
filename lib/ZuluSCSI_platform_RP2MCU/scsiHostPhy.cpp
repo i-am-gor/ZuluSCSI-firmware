@@ -26,6 +26,10 @@
 #include "scsi_accel_host.h"
 #include <assert.h>
 #include <string.h>
+#ifdef CHOPWERK_BRIDGE
+#include <hardware/sync.h>
+#include <pico/time.h>
+#endif
 
 #include <scsi2sd.h>
 extern "C" {
@@ -144,13 +148,10 @@ uint32_t scsiHostPhyRstSeenCount(void)
 void scsiHostPhyReset(void)
 {
 #ifdef CHOPWERK_BRIDGE
-    if (platform_is_chopwerk_bridge_mode())
-    {
-        logmsg("RST suppressed in bridge mode");
-        scsiHostPhyInitNoReset();
-        return;
-    }
-#endif
+    // A ChopWerk bridge build never drives RST, whoever calls this
+    logmsg("RST suppressed in ChopWerk bridge build");
+    scsiHostPhyInitNoReset();
+#else
     SCSI_RELEASE_OUTPUTS();
     SCSI_ENABLE_INITIATOR();
 
@@ -165,6 +166,7 @@ void scsiHostPhyReset(void)
     delay(250);
     g_scsiHostPhyReset = false;
     g_scsiHostPhyResetCount++;
+#endif
 }
 
 // Select a device and an initiator, ids 0-7.
@@ -706,5 +708,325 @@ void scsiHostPhyRelease()
     g_scsiHostSelectedTarget = -1;
     SCSI_RELEASE_OUTPUTS();
 }
+
+#ifdef CHOPWERK_BRIDGE
+// ---------------------------------------------------------------------------
+// ChopWerk bridge: polite select and byte-wise asynchronous handshake.
+// Plain GPIO only. scsiHostPhyInitNoReset() leaves every SCSI pin as a SIO
+// GPIO, the PIO state machines stopped and g_scsi_host_state IDLE
+// (scsi_accel_host_init), which is the state the stock byte loop runs in.
+// Nothing here calls scsi_accel_*, and nothing drives RST.
+// ---------------------------------------------------------------------------
+
+static uint32_t g_bridgeIrqOffMaxUs;
+static uint64_t g_bridgeLastFeedUs;
+static uint64_t g_bridgeLastProbeUs;
+
+uint32_t scsiHostPhyBridgeIrqOffMaxUs(void)
+{
+    return g_bridgeIrqOffMaxUs;
+}
+
+void scsiHostPhyBridgeRelease(void)
+{
+    SCSI_RELEASE_OUTPUTS();
+}
+
+// Driving BSY enables the status input buffer. While that buffer is disabled
+// REQ reads as asserted (see scsiHostPhyGetPhase), so nothing may read REQ or
+// the phase lines until the buffer has settled.
+#define BRIDGE_BSY_SETTLE_US 2
+
+void scsiHostPhyBridgeDriveBsy(void)
+{
+    SCSI_OUT(BSY, 1);
+    busy_wait_us(BRIDGE_BSY_SETTLE_US);
+}
+
+bool scsiHostPhyBridgeBsyAsserted(void)
+{
+    return SCSI_IN(BSY) && SCSI_IN(BSY);
+}
+
+bool scsiHostPhyBridgeProbeBsy(void)
+{
+    SCSI_OUT(BSY, 0);
+    busy_wait_us(BRIDGE_BSY_SETTLE_US);
+    return scsiHostPhyBridgeBsyAsserted();
+}
+
+// Connected and driving BSY: look at the target's BSY. If it is gone, BSY stays
+// released (we never hold the bus ourselves), otherwise drive BSY again.
+static bool bridgeTargetOnline(void)
+{
+    if (!scsiHostPhyBridgeProbeBsy())
+        return false;
+    scsiHostPhyBridgeDriveBsy();
+    return true;
+}
+
+static inline int bridgePhaseNow(void)
+{
+    int phase = 0;
+    if (SCSI_IN(CD)) phase |= 2;
+    if (SCSI_IN(IO)) phase |= 4;
+    if (SCSI_IN(MSG)) phase |= 1;
+    return phase;
+}
+
+BridgeSelectResult scsiHostPhySelectPolite(uint8_t target_id, uint8_t initiator_id)
+{
+    static bool selfTestLogged = false;
+    uint32_t const idmask = (1u << target_id) | (1u << initiator_id);
+    bool busy = false;
+    bool yielded = false;
+    bool selfTestFailed = false;
+    uint32_t yieldWhy = 0, yieldData = 0;
+    int yieldAt = 0;
+
+    // Step 1: nothing driven (defensive; also makes the BSY / SEL pins read BSY / SEL)
+    SCSI_RELEASE_OUTPUTS();
+
+    // Steps 2-5: no logging from here to restore_interrupts()
+    uint32_t irq = save_and_disable_interrupts();
+    uint32_t t0 = time_us_32();
+
+    // Step 3: bus free for 20 us. The last sample is immediately followed by the BSY assertion.
+    for (int i = 0; ; i++)
+    {
+        if (SCSI_IN(BSY) || SCSI_IN(SEL))
+        {
+            busy = true;
+            break;
+        }
+        if (i >= 20) break;
+        busy_wait_us(1);
+    }
+
+    if (!busy)
+    {
+        // Step 4: assert BSY and listen. With BSY driven the shared pins read MSG / CD.
+        SCSI_OUT(BSY, 1);
+        // the status input buffer must settle before REQ and the phase lines are read
+        busy_wait_us(BRIDGE_BSY_SETTLE_US);
+        for (int i = 0; i < 10; i++)
+        {
+            uint32_t d = SCSI_IN_DATA();
+            uint32_t why = (d != 0 ? 1 : 0) | (SCSI_IN(IO) ? 2 : 0) | (SCSI_IN(CD) ? 4 : 0) |
+                           (SCSI_IN(MSG) ? 8 : 0) | (SCSI_IN(REQ) ? 16 : 0);
+            if (why != 0)
+            {
+                yielded = true;
+                yieldWhy = why;
+                yieldData = d;
+                yieldAt = i;
+                break;
+            }
+            if (i < 9) busy_wait_us(1); // no unobserved wait between the last sample and SEL
+        }
+
+        if (yielded)
+        {
+            SCSI_RELEASE_OUTPUTS();
+        }
+        else
+        {
+            // Step 5: SEL, ATN, both ID bits, then release BSY
+            SCSI_OUT(SEL, 1);
+            busy_wait_us(3); // bus clear + bus settle delay (1.2 us) before the ID bits; busy_wait_us(n) guarantees more than n-1 us
+            SCSI_OUT(ATN, 1);
+            SCSI_OUT_DATA(idmask);
+            busy_wait_us(2);
+            SCSI_OUT(BSY, 0);
+            busy_wait_us(BRIDGE_BSY_SETTLE_US);
+            // Step 7: BSY is released, so the shared pin reads SEL, which we assert
+            selfTestFailed = !SCSI_IN(SEL);
+        }
+    }
+
+    uint32_t irqOff = time_us_32() - t0;
+    restore_interrupts(irq);
+
+    if (irqOff > g_bridgeIrqOffMaxUs)
+        g_bridgeIrqOffMaxUs = irqOff;
+
+    if (busy)
+        return BRIDGE_SELECT_BUS_BUSY;
+    if (yielded)
+    {
+        // Which signal made us yield: bit 0 data lines, 1 IO, 2 CD, 3 MSG, 4 REQ
+        logmsg("ChopWerk bridge: select yielded at sample ", yieldAt, ": signals ", yieldWhy, " data ", yieldData);
+        return BRIDGE_SELECT_YIELDED;
+    }
+
+    if (selfTestFailed && !selfTestLogged)
+    {
+        selfTestLogged = true;
+        logmsg("ChopWerk bridge: SEL self-test failed, SEL does not read back asserted after select");
+    }
+
+    // Step 6: wait up to 250 ms for the target to assert BSY
+    uint64_t start = time_us_64();
+    g_bridgeLastFeedUs = start;
+    bool answered = false;
+    for (;;)
+    {
+        if (SCSI_IN(BSY) && SCSI_IN(BSY))
+        {
+            answered = true;
+            break;
+        }
+        uint64_t now = time_us_64();
+        if (now - start >= 250000)
+            break;
+        if (now - g_bridgeLastFeedUs >= 1000)
+        {
+            platform_reset_watchdog();
+            g_bridgeLastFeedUs = now;
+        }
+    }
+
+    if (answered)
+    {
+        // Release the ID bits, drive BSY (enables the phase inputs), then drop SEL
+        SCSI_RELEASE_DATA_REQ();
+        scsiHostPhyBridgeDriveBsy();
+        SCSI_OUT(SEL, 0);
+        return BRIDGE_SELECT_SELECTED;
+    }
+
+    // SCSI-2 selection abort: release the data lines, keep SEL for 200 us, look at BSY again
+    SCSI_RELEASE_DATA_REQ();
+    busy_wait_us(200);
+    if (scsiHostPhyBridgeBsyAsserted())
+    {
+        scsiHostPhyBridgeDriveBsy();
+        SCSI_OUT(SEL, 0);
+        return BRIDGE_SELECT_SELECTED_LATE;
+    }
+    SCSI_RELEASE_OUTPUTS();
+    return BRIDGE_SELECT_TIMEOUT;
+}
+
+// Wait for REQ to reach the wanted level. Checks, in this order: abort word,
+// deadline, then (every 100 us, and only while waiting for REQ to assert) that the target still holds BSY. The watchdog
+// is fed only while under the deadline.
+static BridgeXferResult bridgeWaitReq(bool want, uint64_t deadlineUs, const volatile uint32_t *abortWord)
+{
+    uint32_t spins = 0;
+    for (;;)
+    {
+        if (abortWord && *abortWord != 0)
+            return BRIDGE_XFER_ABORTED;
+
+        if ((bool)SCSI_IN(REQ) == want && (bool)SCSI_IN(REQ) == want)
+            return BRIDGE_XFER_DONE;
+
+        if ((++spins & 15) == 0)
+        {
+            uint64_t now = time_us_64();
+            if (now >= deadlineUs)
+                return BRIDGE_XFER_DEADLINE;
+            if (now - g_bridgeLastFeedUs >= 1000)
+            {
+                platform_reset_watchdog();
+                g_bridgeLastFeedUs = now;
+            }
+            // Probe only while waiting for REQ to assert. While waiting for REQ
+            // to release, ACK is asserted and BSY must stay driven: the probe
+            // would disable the control buffer in the middle of a handshake.
+            // The deadline bounds that wait.
+            if (want && now - g_bridgeLastProbeUs >= 100)
+            {
+                g_bridgeLastProbeUs = now;
+                if (!bridgeTargetOnline())
+                    return BRIDGE_XFER_BUS_FREE;
+            }
+        }
+    }
+}
+
+BridgeXferResult scsiHostPhyBridgeWaitPhase(int *phase, uint64_t deadlineUs, const volatile uint32_t *abortWord)
+{
+    if (time_us_64() >= deadlineUs)
+        return BRIDGE_XFER_DEADLINE;
+    BridgeXferResult r = bridgeWaitReq(true, deadlineUs, abortWord);
+    if (r != BRIDGE_XFER_DONE)
+        return r;
+    // REQ asserted: the phase lines are valid and stable now
+    *phase = bridgePhaseNow();
+    return BRIDGE_XFER_DONE;
+}
+
+BridgeXferResult scsiHostPhyBridgeRead(uint8_t *buf, uint32_t max, uint32_t *count, int expectedPhase,
+                                       uint64_t deadlineUs, const volatile uint32_t *abortWord,
+                                       uint32_t *parityErrors, bool atnBeforeLastAck)
+{
+    *count = 0;
+    for (uint32_t i = 0; i < max; i++)
+    {
+        if (time_us_64() >= deadlineUs)
+            return BRIDGE_XFER_DEADLINE;
+
+        BridgeXferResult r = bridgeWaitReq(true, deadlineUs, abortWord);
+        if (r != BRIDGE_XFER_DONE)
+            return r;
+
+        if (bridgePhaseNow() != expectedPhase)
+            return BRIDGE_XFER_PHASE_CHANGED; // no ACK
+
+        uint32_t d = SCSI_IN_DATA();
+        SCSI_OUT(ACK, 1);
+        if (atnBeforeLastAck && i + 1 == max)
+            SCSI_OUT(ATN, 1);
+        buf[i] = (uint8_t)d;
+        *count = i + 1;
+        if (parityErrors && !scsi_check_parity(d))
+            (*parityErrors)++;
+
+        r = bridgeWaitReq(false, deadlineUs, abortWord);
+        SCSI_OUT(ACK, 0);
+        if (r != BRIDGE_XFER_DONE)
+            return r;
+    }
+    return BRIDGE_XFER_DONE;
+}
+
+BridgeXferResult scsiHostPhyBridgeWrite(const uint8_t *buf, uint32_t n, uint32_t *count, int expectedPhase,
+                                        uint64_t deadlineUs, const volatile uint32_t *abortWord,
+                                        bool releaseAtnBeforeLastAck)
+{
+    *count = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (time_us_64() >= deadlineUs)
+            return BRIDGE_XFER_DEADLINE;
+
+        BridgeXferResult r = bridgeWaitReq(true, deadlineUs, abortWord);
+        if (r != BRIDGE_XFER_DONE)
+            return r;
+
+        if (bridgePhaseNow() != expectedPhase)
+            return BRIDGE_XFER_PHASE_CHANGED; // no data driven, no ACK
+
+        SCSI_OUT_DATA(buf[i]);
+        delay_100ns(); // DB setup time before ACK
+        if (releaseAtnBeforeLastAck && i + 1 == n)
+        {
+            SCSI_OUT(ATN, 0);
+            busy_wait_us(1);
+        }
+        SCSI_OUT(ACK, 1);
+        *count = i + 1;
+
+        r = bridgeWaitReq(false, deadlineUs, abortWord);
+        SCSI_RELEASE_DATA_REQ();
+        SCSI_OUT(ACK, 0);
+        if (r != BRIDGE_XFER_DONE)
+            return r;
+    }
+    return BRIDGE_XFER_DONE;
+}
+#endif // CHOPWERK_BRIDGE
 
 #endif

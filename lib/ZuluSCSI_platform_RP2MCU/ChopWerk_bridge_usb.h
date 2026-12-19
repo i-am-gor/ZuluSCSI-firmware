@@ -73,6 +73,10 @@ void bridgeUsbInputsClear(uint32_t mask);
 void bridgeUsbAbortRequest(BridgeAbortReason reason);
 BridgeAbortReason bridgeUsbAbortTake(void);
 
+// The abort word itself, for the SCSI handshake loops to watch (nonzero means
+// stop). Read-only for them; only bridgeUsbAbortTake() clears it.
+const volatile uint32_t *bridgeUsbAbortWord(void);
+
 // The main loop calls this after it observes a generation change: forgets
 // every armed transfer and every completion record.
 void bridgeUsbDropArmed(void);

@@ -1727,15 +1727,11 @@ static void reinitSCSI(bool power_on_with_sd)
 
     // Initializer initiator mode state machine
 #ifdef CHOPWERK_BRIDGE
-    if (platform_is_chopwerk_bridge_mode())
-    {
-      bridgeInit();
-    }
-    else
+    // INITIATOR switch on is always the ChopWerk bridge in this build
+    bridgeInit();
+#else
+    scsiInitiatorInit();
 #endif
-    {
-      scsiInitiatorInit();
-    }
 
     blinkStatus(BLINK_STATUS_OK);
 
@@ -2252,7 +2248,11 @@ static void zuluscsi_setup_sd_card(bool wait_for_card = true)
   #ifdef PLATFORM_HAS_INITIATOR_MODE
       if (platform_is_initiator_mode_enabled())
       {
+#ifdef CHOPWERK_BRIDGE
+        logmsg("No SD card detected, none is needed in ChopWerk bridge mode");
+#else
         logmsg("No SD card detected, imaging to SD card not possible");
+#endif
       }
       else
   #endif
@@ -2468,15 +2468,8 @@ extern "C" void zuluscsi_setup(void)
   zuluscsi_setup_sd_card(!is_initiator);
 
 #ifdef CHOPWERK_BRIDGE
-  if (!is_initiator && g_sdcard_present && ini_getbool("SCSI", "BridgeMode", 0, CONFIGFILE))
-  {
-    logmsg("zuluscsi.ini [SCSI] BridgeMode = 1: rebooting into ChopWerk bridge mode");
-    platform_request_chopwerk_bridge_reboot();
-    spin_for_reboot(g_rebooting);
-  }
-
   // With no SD card reinitSCSI() is never reached, so bring the bridge up here.
-  if (is_initiator && platform_is_chopwerk_bridge_mode())
+  if (is_initiator)
   {
     bridgeInit();
   }
@@ -2653,15 +2646,10 @@ extern "C" void zuluscsi_main_loop(void)
   if (is_initiator)
   {
 #ifdef CHOPWERK_BRIDGE
-    if (platform_is_chopwerk_bridge_mode())
-    {
-      bridgeMainLoop();
-    }
-    else
+    bridgeMainLoop();
+#else
+    scsiInitiatorMainLoop();
 #endif
-    {
-      scsiInitiatorMainLoop();
-    }
     save_logfile();
   }
   else

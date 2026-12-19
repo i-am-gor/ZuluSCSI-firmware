@@ -36,9 +36,6 @@
 // Constants (design 4.3, 4.7)
 // ---------------------------------------------------------------------------
 
-// Bridge's own SCSI ID (decision D3). A command addressed to it never goes anywhere.
-#define BRIDGE_SCSI_ID 6
-
 // 1,023 full packets. The USB controller driver takes a 16-bit length and
 // copies whatever length arrives into the buffer (design F18); scsiDev.data
 // is 65,536 bytes so even a final over-long packet cannot leave it.
@@ -57,6 +54,20 @@
 #define ASCQ_DEADLINE 0x04
 #define ASCQ_TOO_LARGE 0x07
 #define ASCQ_NOT_ALLOWED 0x08
+#define ASCQ_BUS_BUSY 0x01
+#define ASCQ_YIELDED 0x02
+#define ASCQ_SEL_TIMEOUT 0x03
+#define ASCQ_BUS_FREE 0x09
+#define ASCQ_TARGET_STUCK 0x0A
+#define ASCQ_PROTOCOL 0x0B // addition to the design's table: unexpected phase or message from the target
+
+// Whole-command deadline including selection (design 4.4 item 6). Fixed for
+// step 3; the ini key BridgeCommandTimeoutMs comes in step 4. Below the Mac's 5 s.
+#define BRIDGE_COMMAND_TIMEOUT_MS 4000
+// Waits that end a connection (design 4.4, 4.6)
+#define BRIDGE_BUS_FREE_WAIT_US 250000
+#define BRIDGE_UNWIND_PHASE_US 250000
+#define BRIDGE_UNWIND_MAX_BYTES 4096
 
 static_assert(sizeof(scsiDev.data) >= 65536, "bridge data buffer is scsiDev.data");
 
@@ -125,10 +136,10 @@ static const char *botName(BridgeBotState s)
 
 static const char *abortName(BridgeAbortReason r)
 {
-  static const char *const names[7] = {
-    "none", "host_reset", "usb_unconfigured", "usb_suspend", "deadline", "watchdog", "overrun"
+  static const char *const names[8] = {
+    "none", "host_reset", "usb_unconfigured", "usb_suspend", "deadline", "watchdog", "overrun", "protocol"
   };
-  return ((unsigned)r < 7) ? names[r] : "?";
+  return ((unsigned)r < 8) ? names[r] : "?";
 }
 
 static bool botGo(BridgeBotState to, const char *why)
@@ -197,8 +208,7 @@ static void inStepToZlp(void)
 // is not REQUEST SENSE is accepted.
 static uint8_t g_senseAscq[8];
 
-// Counters reported by GET BUS STATUS. The yield count stays 0 until the
-// polite select exists (step 3).
+// Counters reported by GET BUS STATUS. The yield count counts "bus busy" and "yielded".
 static uint32_t g_yieldCount = 0;
 
 static uint8_t g_cbw[64] __attribute__((aligned(4)));
@@ -246,19 +256,518 @@ static uint8_t abortAscq(BridgeAbortReason r)
       return ASCQ_DEADLINE;
     case BRIDGE_ABORT_OVERRUN:
       return ASCQ_TOO_LARGE;
+    case BRIDGE_ABORT_PROTOCOL:
+      return ASCQ_PROTOCOL;
     default:
       return ASCQ_ABORTED_BY_HOST;
   }
 }
 
-// Step 2: no SCSI command ever runs, so there is nothing on the bus to unwind.
-// Step 3 puts the ATN / MESSAGE OUT ABORT / bus-free sequence (design 4.6) here.
-static void botUnwindScsi(void)
+// Sense for the failure that sent the command to ABORTING. Set together with
+// g_abortReason by botEnterAborting() and by the EXECUTE step.
+static uint8_t g_abortAscq = ASCQ_ABORTED_BY_HOST;
+
+// ---------------------------------------------------------------------------
+// SCSI connection and bus hold (explicit state, one setter each)
+//
+// g_conn: is a target connected to us, i.e. may this board be driving BSY,
+// ATN, ACK or data on the bus?
+//   CONN_NONE -> CONN_SELECTED   scsiHostPhySelectPolite() returned selected (or late)
+//   CONN_SELECTED -> CONN_NONE   all outputs released and the bus is free or
+//                                abandoned: bus free seen, command complete and
+//                                bus free, or the end of botUnwindScsi()
+// Every other change is refused. While CONN_NONE nothing is driven.
+//
+// g_busHold: is a target known to be holding the bus after an unwind failed?
+//   BUS_HOLD_NONE -> BUS_HOLD_STUCK   botUnwindScsi() ended with the target still
+//                                     asserting BSY (outputs all released, no reset)
+//   BUS_HOLD_STUCK -> BUS_HOLD_NONE   busHoldRefresh() saw BSY released
+// Reported as busy-while-idle (GET BUS STATUS byte 0 bit 0) while STUCK; commands
+// fail at once with ASCQ 0A while it is STUCK and BSY is still seen.
+// ---------------------------------------------------------------------------
+
+enum BridgeConn : uint8_t { CONN_NONE, CONN_SELECTED };
+enum BridgeBusHold : uint8_t { BUS_HOLD_NONE, BUS_HOLD_STUCK };
+
+static BridgeConn g_conn = CONN_NONE;
+static BridgeBusHold g_busHold = BUS_HOLD_NONE;
+
+static void connSet(BridgeConn to, const char *why)
 {
+  if (to == g_conn)
+    return;
+  g_conn = to; // both directions of the two-state table are allowed
+  dbgmsg("ChopWerk bridge: bus connection ", to == CONN_SELECTED ? "selected" : "none", " (", why, ")");
 }
 
-// EXECUTE for step 2. No SCSI bus activity at all.
-static void botExecute(void)
+static void busHoldSet(BridgeBusHold to, const char *why)
+{
+  if (to == g_busHold)
+    return;
+  g_busHold = to;
+  if (to == BUS_HOLD_STUCK)
+    logmsg("ChopWerk bridge: target stuck on bus: ", why);
+  else
+    logmsg("ChopWerk bridge: target no longer holding the bus: ", why);
+}
+
+// Passive: only valid with nothing driven (CONN_NONE). Returns true while stuck.
+static bool busHoldRefresh(void)
+{
+  if (g_busHold == BUS_HOLD_NONE)
+    return false;
+  if (g_conn != CONN_NONE || scsiHostPhyBridgeBsyAsserted())
+    return true;
+  busHoldSet(BUS_HOLD_NONE, "BSY seen released");
+  return false;
+}
+
+// Wait for the target to release BSY. The board drives nothing. Feeds the watchdog.
+static bool bridgeWaitBusFree(uint32_t timeoutUs)
+{
+  uint64_t end = time_us_64() + timeoutUs;
+  uint64_t lastFeed = 0;
+  for (;;)
+  {
+    if (!scsiHostPhyBridgeBsyAsserted())
+      return true;
+    uint64_t now = time_us_64();
+    if (now >= end)
+      return false;
+    if (now - lastFeed >= 1000)
+    {
+      platform_reset_watchdog();
+      lastFeed = now;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SCSI command runner (design 4.4 items 2, 3, 5, 6)
+// ---------------------------------------------------------------------------
+
+enum BridgeCmdOutcome : uint8_t
+{
+  CMD_DONE,          // STATUS phase reached, COMMAND COMPLETE, bus free
+  CMD_FAILED,        // failed; every output is already released
+  CMD_NEEDS_UNWIND   // failed with a target connected; outputs left as they are, botUnwindScsi() must run
+};
+
+struct BridgeCmdResult
+{
+  BridgeCmdOutcome outcome;
+  BridgeAbortReason reason; // NEEDS_UNWIND
+  uint8_t ascq;             // FAILED, NEEDS_UNWIND
+  bool yielded;             // counts as a yield
+  bool haveStatus;
+  uint8_t scsiStatus;
+  uint32_t dataIn;
+  uint32_t parityErrors;
+  int lastPhase;            // last phase seen, -1 none
+  const char *what;
+};
+
+static void cmdUnwind(BridgeCmdResult *r, BridgeAbortReason reason, uint8_t ascq, const char *what)
+{
+  r->outcome = CMD_NEEDS_UNWIND;
+  r->reason = reason;
+  r->ascq = ascq;
+  r->what = what;
+}
+
+static void cmdFailReleased(BridgeCmdResult *r, uint8_t ascq, const char *what)
+{
+  scsiHostPhyBridgeRelease();
+  connSet(CONN_NONE, what);
+  r->outcome = CMD_FAILED;
+  r->ascq = ascq;
+  r->what = what;
+}
+
+// Returns true if the transfer result ends the command (r is filled in).
+static bool cmdXferEnded(BridgeXferResult xr, const volatile uint32_t *abortWord, BridgeCmdResult *r)
+{
+  switch (xr)
+  {
+    case BRIDGE_XFER_DONE:
+    case BRIDGE_XFER_PHASE_CHANGED:
+      return false;
+    case BRIDGE_XFER_DEADLINE:
+      cmdUnwind(r, BRIDGE_ABORT_DEADLINE, ASCQ_DEADLINE, "deadline");
+      return true;
+    case BRIDGE_XFER_ABORTED:
+    {
+      BridgeAbortReason reason = (BridgeAbortReason)*abortWord;
+      if (reason == BRIDGE_ABORT_NONE)
+        reason = BRIDGE_ABORT_HOST_RESET;
+      cmdUnwind(r, reason, abortAscq(reason), "aborted by host side");
+      return true;
+    }
+    case BRIDGE_XFER_BUS_FREE:
+    default:
+      cmdFailReleased(r, ASCQ_BUS_FREE, "unexpected bus free");
+      return true;
+  }
+}
+
+// Run one command. Never drives RST. On return either nothing is driven
+// (DONE, FAILED) or a target is connected and botUnwindScsi() must run
+// (NEEDS_UNWIND, g_conn == CONN_SELECTED, or nothing connected for a pre-select abort).
+static void bridgeRunCommand(uint8_t target, const uint8_t *cdb, uint8_t cdbLen,
+                             uint8_t *buf, uint32_t bufMax, uint32_t timeoutMs, BridgeCmdResult *r)
+{
+  memset(r, 0, sizeof(*r));
+  r->lastPhase = -1;
+
+  if (busHoldRefresh())
+  {
+    r->outcome = CMD_FAILED;
+    r->ascq = ASCQ_TARGET_STUCK;
+    r->what = "target stuck on bus";
+    return;
+  }
+
+  // Start from a clean abort word, then look at the level inputs. The USB
+  // callbacks set the level (configured / BOT reset input) BEFORE the abort
+  // word, so an event is seen either by the levels below or by the word the
+  // handshake loops watch; none is lost between the take and the first select.
+  bridgeUsbAbortTake();
+  const volatile uint32_t *abortWord = bridgeUsbAbortWord();
+  if (!bridgeUsbConfigured())
+  {
+    cmdUnwind(r, BRIDGE_ABORT_USB_UNCONFIGURED, ASCQ_ABORTED_BY_HOST, "usb deconfigured before select");
+    return;
+  }
+  if (bridgeUsbInputs() & BRIDGE_IN_BOT_RESET)
+  {
+    cmdUnwind(r, BRIDGE_ABORT_HOST_RESET, ASCQ_ABORTED_BY_HOST, "bulk-only reset before select");
+    return;
+  }
+
+  uint64_t const deadline = time_us_64() + (uint64_t)timeoutMs * 1000;
+
+  switch (scsiHostPhySelectPolite(target, BRIDGE_SCSI_ID))
+  {
+    case BRIDGE_SELECT_BUS_BUSY:
+      r->outcome = CMD_FAILED; r->ascq = ASCQ_BUS_BUSY; r->yielded = true; r->what = "bus busy";
+      return;
+    case BRIDGE_SELECT_YIELDED:
+      r->outcome = CMD_FAILED; r->ascq = ASCQ_YIELDED; r->yielded = true; r->what = "yielded";
+      return;
+    case BRIDGE_SELECT_TIMEOUT:
+      r->outcome = CMD_FAILED; r->ascq = ASCQ_SEL_TIMEOUT; r->what = "selection timeout";
+      return;
+    case BRIDGE_SELECT_SELECTED_LATE:
+      connSet(CONN_SELECTED, "selected late");
+      cmdUnwind(r, BRIDGE_ABORT_DEADLINE, ASCQ_SEL_TIMEOUT, "target answered after the selection timeout");
+      return;
+    case BRIDGE_SELECT_SELECTED:
+    default:
+      connSet(CONN_SELECTED, "selected");
+      break;
+  }
+
+  bool atn = true;           // ATN asserted by the select
+  bool identSent = false;
+  bool cmdSent = false;
+  bool rejectPending = false;
+
+  for (;;)
+  {
+    int phase = 0;
+    BridgeXferResult xr = scsiHostPhyBridgeWaitPhase(&phase, deadline, abortWord);
+    if (xr != BRIDGE_XFER_DONE)
+    {
+      cmdXferEnded(xr, abortWord, r);
+      return;
+    }
+    r->lastPhase = phase;
+    uint32_t n = 0;
+
+    switch (phase)
+    {
+      case MESSAGE_OUT:
+      {
+        uint8_t m;
+        if (rejectPending) { m = MSG_REJECT; rejectPending = false; }
+        else if (!identSent) { m = 0x80; identSent = true; } // IDENTIFY, no disconnect privilege
+        else m = 0x08;                                       // NO OPERATION
+        xr = scsiHostPhyBridgeWrite(&m, 1, &n, MESSAGE_OUT, deadline, abortWord, true);
+        if (n == 1) atn = false;
+        if (cmdXferEnded(xr, abortWord, r)) return;
+        break;
+      }
+
+      case COMMAND:
+        if (cmdSent)
+        {
+          cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "target asked for COMMAND twice");
+          return;
+        }
+        if (atn && !identSent)
+        {
+          // Target went straight to COMMAND, it does not take messages
+          scsiHostPhySetATN(false);
+          atn = false;
+        }
+        xr = scsiHostPhyBridgeWrite(cdb, cdbLen, &n, COMMAND, deadline, abortWord, false);
+        if (cmdXferEnded(xr, abortWord, r)) return;
+        if (xr == BRIDGE_XFER_PHASE_CHANGED)
+        {
+          cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "phase changed inside COMMAND");
+          return;
+        }
+        cmdSent = true;
+        break;
+
+      case DATA_IN:
+        if (r->dataIn >= bufMax)
+        {
+          // More data on offer than we may take: no ACK, unwind
+          cmdUnwind(r, BRIDGE_ABORT_OVERRUN, ASCQ_TOO_LARGE, "data in overrun");
+          return;
+        }
+        xr = scsiHostPhyBridgeRead(buf + r->dataIn, bufMax - r->dataIn, &n, DATA_IN, deadline, abortWord,
+                                   &r->parityErrors, false);
+        r->dataIn += n;
+        if (cmdXferEnded(xr, abortWord, r)) return;
+        break;
+
+      case STATUS:
+      {
+        uint8_t st = 0;
+        xr = scsiHostPhyBridgeRead(&st, 1, &n, STATUS, deadline, abortWord, &r->parityErrors, false);
+        if (n == 1) { r->scsiStatus = st; r->haveStatus = true; }
+        if (cmdXferEnded(xr, abortWord, r)) return;
+        break;
+      }
+
+      case MESSAGE_IN:
+      {
+        uint8_t m = 0;
+        xr = scsiHostPhyBridgeRead(&m, 1, &n, MESSAGE_IN, deadline, abortWord, &r->parityErrors, false);
+        if (cmdXferEnded(xr, abortWord, r)) return;
+        if (n == 0) break;
+
+        if (m == MSG_COMMAND_COMPLETE)
+        {
+          // Release everything and let the target go to bus free
+          scsiHostPhyBridgeRelease();
+          if (bridgeWaitBusFree(BRIDGE_BUS_FREE_WAIT_US))
+          {
+            connSet(CONN_NONE, "command complete, bus free");
+            if (r->haveStatus)
+              r->outcome = CMD_DONE;
+            else
+            {
+              r->outcome = CMD_FAILED;
+              r->ascq = ASCQ_PROTOCOL;
+              r->what = "command complete without a STATUS phase";
+            }
+          }
+          else
+          {
+            cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "target held BSY after command complete");
+          }
+          return;
+        }
+        else if (m == 0x01)
+        {
+          // Extended message: read it and reject it. ATN goes up with the ACK of its last byte.
+          uint8_t len = 0;
+          xr = scsiHostPhyBridgeRead(&len, 1, &n, MESSAGE_IN, deadline, abortWord, &r->parityErrors, false);
+          if (cmdXferEnded(xr, abortWord, r)) return;
+          if (n != 1)
+          {
+            cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "phase changed inside extended message");
+            return;
+          }
+          uint8_t tmp[256];
+          uint32_t want = (len == 0) ? 256 : len;
+          xr = scsiHostPhyBridgeRead(tmp, want, &n, MESSAGE_IN, deadline, abortWord, &r->parityErrors, true);
+          if (cmdXferEnded(xr, abortWord, r)) return;
+          if (n != want)
+          {
+            cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "phase changed inside extended message");
+            return;
+          }
+          atn = true;
+          rejectPending = true;
+        }
+        else if (m == 0x02 || m == 0x03 || m == 0x08)
+        {
+          // SAVE DATA POINTER, RESTORE POINTERS, NO OPERATION: ignored
+        }
+        else
+        {
+          // DISCONNECT (no privilege was granted) or anything else
+          cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "unexpected message");
+          return;
+        }
+        break;
+      }
+
+      default: // DATA_OUT (not expected in step 3) or a reserved phase
+        cmdUnwind(r, BRIDGE_ABORT_PROTOCOL, ASCQ_PROTOCOL, "unexpected phase");
+        return;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Unwind (design 4.6 steps 1-5). Runs from ABORTING and from RESET_RECOVERY.
+// Ignores the abort word: it is the abort. Own bounds: 250 ms and 4,096 bytes
+// for the answering loop, 250 ms for bus free. No RST. At the end every output
+// this board drives is released. Returns true if the target still holds BSY.
+// ---------------------------------------------------------------------------
+static bool botUnwindScsi(void)
+{
+  if (g_conn == CONN_NONE)
+  {
+    scsiHostPhyBridgeRelease();
+    return false;
+  }
+
+  bool freed = false;
+  bool sentAbort = false;
+  uint32_t bytes = 0;
+  uint64_t const phaseEnd = time_us_64() + BRIDGE_UNWIND_PHASE_US;
+
+  // Is the target still there? (Look with BSY released; never take the bus ourselves.)
+  if (!scsiHostPhyBridgeProbeBsy())
+  {
+    freed = true;
+  }
+  else
+  {
+    scsiHostPhyBridgeDriveBsy();
+    scsiHostPhySetATN(true); // step 1
+
+    // Steps 2 and 3
+    while (!sentAbort && bytes < BRIDGE_UNWIND_MAX_BYTES)
+    {
+      int phase = 0;
+      BridgeXferResult xr = scsiHostPhyBridgeWaitPhase(&phase, phaseEnd, nullptr);
+      if (xr == BRIDGE_XFER_BUS_FREE) { freed = true; break; }
+      if (xr != BRIDGE_XFER_DONE) break;
+
+      uint8_t b = 0;
+      uint32_t n = 0;
+      if (phase == DATA_IN || phase == STATUS || phase == MESSAGE_IN)
+      {
+        xr = scsiHostPhyBridgeRead(&b, 1, &n, phase, phaseEnd, nullptr, nullptr, false); // discard
+      }
+      else if (phase == DATA_OUT || phase == COMMAND)
+      {
+        xr = scsiHostPhyBridgeWrite(&b, 1, &n, phase, phaseEnd, nullptr, false); // zero pad
+      }
+      else if (phase == MESSAGE_OUT)
+      {
+        b = 0x06; // ABORT, ATN released before its ACK
+        xr = scsiHostPhyBridgeWrite(&b, 1, &n, MESSAGE_OUT, phaseEnd, nullptr, true);
+        if (n == 1) sentAbort = true;
+      }
+      else
+      {
+        break; // reserved phase: nothing to answer
+      }
+      bytes += n;
+      if (xr == BRIDGE_XFER_BUS_FREE) { freed = true; break; }
+      if (xr != BRIDGE_XFER_DONE && xr != BRIDGE_XFER_PHASE_CHANGED) break;
+    }
+  }
+
+  // Step 4: let go of everything and wait for the target to release BSY
+  scsiHostPhyBridgeRelease();
+  if (!freed)
+    freed = bridgeWaitBusFree(BRIDGE_BUS_FREE_WAIT_US);
+
+  // Step 5
+  scsiHostPhyBridgeRelease();
+  connSet(CONN_NONE, "unwind finished");
+  if (!freed)
+    busHoldSet(BUS_HOLD_STUCK, "BSY still asserted after the abort sequence");
+  logmsg("ChopWerk bridge: unwound SCSI connection, ", (int)bytes, " bytes answered, abort message ",
+         sentAbort ? "sent" : "not sent", ", ", freed ? "bus free" : "TARGET STUCK");
+  return !freed;
+}
+
+static const char *phaseName(int p)
+{
+  switch (p)
+  {
+    case DATA_OUT: return "DATA_OUT";
+    case DATA_IN: return "DATA_IN";
+    case COMMAND: return "COMMAND";
+    case STATUS: return "STATUS";
+    case MESSAGE_OUT: return "MESSAGE_OUT";
+    case MESSAGE_IN: return "MESSAGE_IN";
+    case -1: return "none";
+    default: return "reserved";
+  }
+}
+
+// Bit per target ID: first successful INQUIRY already logged
+static uint8_t g_inquiryLogged = 0;
+
+// Run a command on the bus. Returns true if the BOT machine must go to ABORTING
+// (g_abortReason / g_abortAscq are set); otherwise cmd.* holds the outcome.
+static bool botRunOnBus(void)
+{
+  uint8_t const id = cmd.lun & 7;
+  uint8_t const op = cmd.cdb[0];
+  uint32_t const maxIn = (cmd.length < BRIDGE_MAX_DATA) ? cmd.length : BRIDGE_MAX_DATA;
+
+  BridgeCmdResult r;
+  uint32_t t0 = millis();
+  bridgeRunCommand(id, cmd.cdb, cmd.cdbLen, scsiDev.data, maxIn, BRIDGE_COMMAND_TIMEOUT_MS, &r);
+  uint32_t ms = millis() - t0;
+
+  if (r.yielded)
+    g_yieldCount++;
+
+  dbgmsg("ChopWerk bridge: target ", (int)id, " opcode ", (int)op, " outcome ", (int)r.outcome,
+         " scsi status ", r.haveStatus ? (int)r.scsiStatus : -1, " bytes ", r.dataIn,
+         " parity errors ", r.parityErrors, " ", ms, " ms, interrupts-off max ",
+         scsiHostPhyBridgeIrqOffMaxUs(), " us");
+
+  if (r.outcome == CMD_DONE)
+  {
+    cmd.status = CSW_STATUS_GOOD;
+    cmd.inCount = r.dataIn;
+    cmd.residue = cmd.length - r.dataIn;
+    if (op == 0x12 && r.dataIn > 0 && !(g_inquiryLogged & (1u << id)))
+    {
+      g_inquiryLogged |= (1u << id);
+      logmsg("ChopWerk bridge: first INQUIRY to target ", (int)id, ": device type ", (int)(scsiDev.data[0] & 0x1F),
+             " parity errors ", r.parityErrors);
+    }
+    return false;
+  }
+
+  logmsg("ChopWerk bridge: command failed: target ", (int)id, " opcode ", (int)op, " ", r.what,
+         " (ASCQ ", (int)r.ascq, ") last phase ", phaseName(r.lastPhase));
+
+  if (r.outcome == CMD_NEEDS_UNWIND)
+  {
+    g_abortReason = r.reason;
+    g_abortAscq = r.ascq;
+    return true;
+  }
+  botFail(r.ascq);
+  return false;
+}
+
+// Enter ABORTING for a reason that arrived outside the runner (nothing connected).
+static bool botEnterAborting(BridgeAbortReason reason, const char *why)
+{
+  g_abortReason = reason;
+  g_abortAscq = abortAscq(reason);
+  return botGo(BRIDGE_BOT_ABORTING, why);
+}
+
+// EXECUTE. Returns true if the machine must go to ABORTING.
+static bool botExecute(void)
 {
   uint8_t const id = cmd.lun & 7;
   uint8_t const op = cmd.cdb[0];
@@ -270,7 +779,7 @@ static void botExecute(void)
   if (cmd.refused)
   {
     botFail(ASCQ_TOO_LARGE);
-    return;
+    return false;
   }
 
   // Local replies are device to host
@@ -278,39 +787,33 @@ static void botExecute(void)
 
   if (op == 0xF0 && inOk)
   {
-    // GET BUS STATUS (design F15, 4.7)
+    // GET BUS STATUS (design F15, 4.7). Nothing is driven here, so the bus can be looked at.
     uint8_t *d = scsiDev.data;
     memset(d, 0, 8);
-    d[0] = 0; // flags: busy-while-idle and command-active bits come in later steps
+    d[0] = busHoldRefresh() ? 0x01 : 0x00; // bit 0 busy-while-idle; bit 1 comes in a later step
     uint32_t rst = scsiHostPhyRstSeenCount();
     d[1] = (rst > 255) ? 255 : rst;
     putLe32(d + 4, g_yieldCount);
     cmd.inCount = (cmd.length < 8) ? cmd.length : 8;
-    return;
+    return false;
   }
 
-  if (op == 0x03 && inOk)
+  if (op == 0x03 && inOk && g_senseAscq[id] != 0)
   {
-    if (g_senseAscq[id] != 0)
-    {
-      fillSense(SENSE_KEY_ABORTED_COMMAND, SENSE_ASC_BRIDGE, g_senseAscq[id]);
-      g_senseAscq[id] = 0;
-    }
-    else
-    {
-      // STEP-2-ONLY STUB: with no bridge sense pending, REQUEST SENSE must go
-      // to the target on the bus. Step 3 replaces this branch with that; until
-      // then answer NO SENSE locally.
-      fillSense(0x00, 0x00, 0x00);
-    }
+    fillSense(SENSE_KEY_ABORTED_COMMAND, SENSE_ASC_BRIDGE, g_senseAscq[id]);
+    g_senseAscq[id] = 0;
     cmd.inCount = (cmd.length < 18) ? cmd.length : 18;
-    return;
+    return false;
   }
 
-  // STEP-2 BEHAVIOUR: everything else, including any command addressed to the
-  // bridge's own ID, fails without touching the bus. Host data, if any, was
-  // already received and is discarded.
+  // Step 3: INQUIRY, TEST UNIT READY and REQUEST SENSE (6-byte CDBs, device to host
+  // or no data) go to the bus, to any ID but the bridge's own. Everything else
+  // fails without touching the bus; host data, if any, was received and is discarded.
+  if ((op == 0x12 || op == 0x00 || op == 0x03) && id != BRIDGE_SCSI_ID && inOk && cmd.cdbLen == 6)
+    return botRunOnBus();
+
   botFail(ASCQ_NOT_ALLOWED);
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -404,10 +907,7 @@ static bool botStep(void)
   if (reason != BRIDGE_ABORT_NONE)
   {
     if (st == BRIDGE_BOT_EXECUTE)
-    {
-      g_abortReason = reason;
-      return botGo(BRIDGE_BOT_ABORTING, abortName(reason));
-    }
+      return botEnterAborting(reason, abortName(reason));
     dbgmsg("ChopWerk bridge: abort request '", abortName(reason), "' with no command running");
   }
 
@@ -418,8 +918,7 @@ static bool botStep(void)
       return false;
     if (st == BRIDGE_BOT_EXECUTE)
     {
-      g_abortReason = BRIDGE_ABORT_USB_UNCONFIGURED;
-      return botGo(BRIDGE_BOT_ABORTING, "usb deconfigured");
+      return botEnterAborting(BRIDGE_ABORT_USB_UNCONFIGURED, "usb deconfigured");
     }
     return botGo(BRIDGE_BOT_UNCONFIGURED, "usb deconfigured");
   }
@@ -432,8 +931,7 @@ static bool botStep(void)
   {
     if (st == BRIDGE_BOT_EXECUTE)
     {
-      g_abortReason = BRIDGE_ABORT_HOST_RESET;
-      return botGo(BRIDGE_BOT_ABORTING, "bulk-only reset");
+      return botEnterAborting(BRIDGE_ABORT_HOST_RESET, "bulk-only reset");
     }
     if (st == BRIDGE_BOT_RESET_RECOVERY)
     {
@@ -509,7 +1007,8 @@ static bool botStep(void)
       return false;
 
     case BRIDGE_BOT_EXECUTE:
-      botExecute();
+      if (botExecute())
+        return botGo(BRIDGE_BOT_ABORTING, abortName(g_abortReason));
       if (cmd.dirIn && cmd.length > 0)
       {
         cmd.inSent = 0;
@@ -519,7 +1018,11 @@ static bool botStep(void)
       return botGo(BRIDGE_BOT_STATUS, "no data to send");
 
     case BRIDGE_BOT_ABORTING:
-      botUnwindScsi();
+      {
+      bool const stuck = botUnwindScsi();
+      if (stuck)
+        g_abortAscq = ASCQ_TARGET_STUCK;
+      }
       if (!configured)
         return botGo(BRIDGE_BOT_UNCONFIGURED, "abort: usb deconfigured");
       if (in & BRIDGE_IN_BOT_RESET)
@@ -527,7 +1030,7 @@ static bool botStep(void)
         bridgeUsbInputsClear(BRIDGE_IN_BOT_RESET);
         return botGo(BRIDGE_BOT_RESET_RECOVERY, "abort: bulk-only reset");
       }
-      botFail(abortAscq(g_abortReason));
+      botFail(g_abortAscq);
       return botGo(BRIDGE_BOT_STATUS, abortName(g_abortReason));
 
     case BRIDGE_BOT_DATA_IN:
