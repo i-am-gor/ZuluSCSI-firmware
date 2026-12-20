@@ -28,6 +28,8 @@
 #include <USB.h>
 #include <device/usbd_pvt.h>
 #include <hardware/sync.h>
+#include <hardware/structs/usb.h>
+#include <hardware/regs/usb.h>
 #include <pico/mutex.h>
 
 // ---------------------------------------------------------------------------
@@ -48,30 +50,40 @@
 //  - Read-modify-write on a shared word (take-and-clear, arm tag set-and-clear)
 //    is done by the main loop with interrupts off, so a callback in IRQ
 //    context cannot interleave.
-//  - The only stack calls made from callbacks are the two the BOT
-//    specification requires to happen before the next control request is
-//    processed: stalling both bulk endpoints on Bulk-Only Reset, and
-//    re-stalling an endpoint on a forwarded clear-halt while HALTED. They run
-//    inside tud_task() itself, which is the stack's own context.
+//  - Callbacks make no endpoint calls. The firmware never stalls a bulk
+//    endpoint and never cancels a transfer: a transfer armed before a LINK
+//    RESYNC stays armed until the host completes it, and its completion is
+//    dropped by generation. The only stack call from a callback is the reply
+//    to a control request (tud_control_xfer), which is the stack's own context.
 //  - The main loop takes USB.mutex around every call into the stack, runs
 //    tud_task() itself to drain queued events, then (with interrupts off)
 //    re-checks "configured", the generation, and that no event is queued
 //    before it touches an endpoint. See stackEnter().
 // ---------------------------------------------------------------------------
 
-// Packed words. ARM tag: bit 31 valid, bits 13..0 generation. Completion
-// record: bit 31 valid, bit 30 failed, bits 29..16 generation, bits 15..0 bytes.
-// 14 bits of generation: a stale record could only be mistaken for a current
-// one after exactly 16384 invalidating events without the main loop looking.
+// Packed words. ARM tag: bit 31 valid, bits 13..0 link generation. Completion
+// record: bit 31 valid, bit 30 failed, bits 29..16 link generation, bits 15..0
+// bytes. 14 bits of generation: a stale record could only be mistaken for a
+// current one after exactly 16384 invalidating events without the main loop
+// looking.
 #define TAG_VALID   0x80000000u
 #define REC_VALID   0x80000000u
 #define REC_FAILED  0x40000000u
 #define GEN_MASK    0x3FFFu
 
-static volatile uint32_t g_gen = 0;
+// Hardware generation: the stack tore the endpoints down (bus reset,
+// deconfiguration, interface opened); armed transfers no longer exist.
+// Link generation: also bumped by LINK RESYNC; transfers armed under an older
+// link generation still exist and will complete, and their completions are dropped.
+static volatile uint32_t g_hwGen = 0;
+static volatile uint32_t g_linkGen = 0;
 static volatile bool g_configured = false;
 static volatile uint32_t g_sessions = 0;
-static volatile uint32_t g_inputs = 0;
+// Nonzero when the host sent clear-halt or set-halt on a bulk endpoint in this
+// session (the data toggle may be out of step). Cleared when a session opens.
+static volatile uint32_t g_seqSuspect = 0;
+// Bulk OUT data-sequence errors seen by the poll; written by the main loop only.
+static volatile uint32_t g_seqErrors = 0;
 static volatile uint32_t g_abort = BRIDGE_ABORT_NONE;
 static volatile uint32_t g_armTag[2] = {0, 0};
 static volatile uint32_t g_rec[2] = {0, 0};
@@ -88,8 +100,12 @@ static bool g_usbInitialised = false;
 
 // Class definitions from the USB Bulk-Only Transport specification
 #define BOT_REQ_GET_MAX_LUN 0xFE
-#define BOT_REQ_RESET       0xFF
 #define BRIDGE_MAX_LUN      7
+
+// ChopWerk class request: LINK RESYNC (device to host, 8 bytes reply). Only
+// changes software state; nothing is stalled or cancelled.
+#define BRIDGE_REQ_LINK_RESYNC     0xFD
+#define BRIDGE_CONTRACT_REVISION   2
 
 static int epIndex(uint8_t ep_addr)
 {
@@ -113,7 +129,8 @@ static void bridgeDrvReset(uint8_t rhport)
   if (g_configured)
   {
     g_configured = false;
-    g_gen = g_gen + 1;
+    g_hwGen = g_hwGen + 1;
+    g_linkGen = g_linkGen + 1;
     g_abort = BRIDGE_ABORT_USB_UNCONFIGURED;
   }
 }
@@ -136,7 +153,9 @@ static uint16_t bridgeDrvOpen(uint8_t rhport, tusb_desc_interface_t const *itf, 
 
   // Opening does not arm a transfer; the state machine does that.
   g_itfNum = itf->bInterfaceNumber;
-  g_gen = g_gen + 1;
+  g_hwGen = g_hwGen + 1;
+  g_linkGen = g_linkGen + 1;
+  g_seqSuspect = 0; // a new session re-initialises the endpoints
   g_sessions = g_sessions + 1;
   g_configured = true;
   return drv_len;
@@ -148,7 +167,7 @@ static bool bridgeDrvControl(uint8_t rhport, uint8_t stage, tusb_control_request
   // again for the data/ACK stages of requests whose complete-callback it set;
   // for a forwarded CLEAR_FEATURE it clears that callback straight after the
   // single SETUP-stage call (usbd.c, endpoint-request branch), and it has
-  // already called usbd_edpt_clear_stall() before calling us.
+  // already changed the endpoint before calling us.
   if (stage != CONTROL_STAGE_SETUP) return true;
 
   if (req->bmRequestType_bit.type == TUSB_REQ_TYPE_CLASS &&
@@ -164,19 +183,33 @@ static bool bridgeDrvControl(uint8_t rhport, uint8_t stage, tusb_control_request
       return tud_control_xfer(rhport, req, &max_lun, 1);
     }
 
-    if (req->bRequest == BOT_REQ_RESET &&
-        req->bmRequestType_bit.direction == TUSB_DIR_OUT &&
-        req->wValue == 0 && req->wLength == 0)
+    if (req->bRequest == BRIDGE_REQ_LINK_RESYNC &&
+        req->bmRequestType_bit.direction == TUSB_DIR_IN &&
+        req->wValue == 0 && req->wLength >= 8)
     {
-      // This must happen now, before the host's clear-halt requests are
-      // processed: the stall cancels any armed transfer (design F19), and the
-      // clear-halts that follow then find a quiet endpoint.
-      usbd_edpt_stall(rhport, g_epOut);
-      usbd_edpt_stall(rhport, g_epIn);
-      g_gen = g_gen + 1;
-      g_inputs = BRIDGE_IN_BOT_RESET; // assignment: wipes older clear records
+      // Reply describes the state at arrival, before this request changes it.
+      static uint8_t reply[8];
+      uint8_t const botState = (uint8_t) g_bridgeBotState;
+      uint8_t flags = 0;
+      if (g_armTag[BRIDGE_EP_OUT] & TAG_VALID) flags |= 1u << 0;
+      if (g_armTag[BRIDGE_EP_IN] & TAG_VALID) flags |= 1u << 1;
+      if (botState == BRIDGE_BOT_EXECUTE || botState == BRIDGE_BOT_ABORTING) flags |= 1u << 2;
+      if (g_seqSuspect) flags |= 1u << 3;
+      if (usb_dpram->ep_buf_ctrl[g_epOut & 0x0F].out & USB_BUF_CTRL_DATA1_PID) flags |= 1u << 4;
+      if (usb_dpram->ep_buf_ctrl[g_epIn & 0x0F].in & USB_BUF_CTRL_DATA1_PID) flags |= 1u << 5;
+      uint32_t const seqErrors = g_seqErrors;
+      reply[0] = BRIDGE_CONTRACT_REVISION;
+      reply[1] = botState;
+      reply[2] = flags;
+      reply[3] = 0;
+      reply[4] = seqErrors;
+      reply[5] = seqErrors >> 8;
+      reply[6] = seqErrors >> 16;
+      reply[7] = seqErrors >> 24;
+
+      g_linkGen = g_linkGen + 1;
       g_abort = BRIDGE_ABORT_HOST_RESET;
-      return tud_control_status(rhport, req);
+      return tud_control_xfer(rhport, req, reply, 8);
     }
 
     return false;
@@ -184,21 +217,13 @@ static bool bridgeDrvControl(uint8_t rhport, uint8_t stage, tusb_control_request
 
   if (req->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD &&
       req->bmRequestType_bit.recipient == TUSB_REQ_RCPT_ENDPOINT &&
-      req->bRequest == TUSB_REQ_CLEAR_FEATURE &&
+      (req->bRequest == TUSB_REQ_CLEAR_FEATURE || req->bRequest == TUSB_REQ_SET_FEATURE) &&
       req->wValue == TUSB_REQ_FEATURE_EDPT_HALT)
   {
-    uint8_t const ep_addr = req->wIndex & 0xFF;
-    int const ep = epIndex(ep_addr);
-    if (ep < 0) return true;
-
-    g_inputs = g_inputs | (ep == BRIDGE_EP_OUT ? BRIDGE_IN_OUT_CLEARED : BRIDGE_IN_IN_CLEARED);
-
-    // BOT: while HALTED, a clear-halt not preceded by a Bulk-Only Reset must
-    // leave the endpoint stalled.
-    if (g_bridgeBotState == BRIDGE_BOT_HALTED && !(g_inputs & BRIDGE_IN_BOT_RESET))
-    {
-      usbd_edpt_stall(rhport, ep_addr);
-    }
+    // The stack has already changed the endpoint (clear resets the data
+    // toggle) before this callback runs, so all the bridge can do is record
+    // it; the host must start a new USB session.
+    if (epIndex(req->wIndex & 0xFF) >= 0) g_seqSuspect = 1;
     // The stack always ACKs a standard endpoint request, whatever we return.
     return true;
   }
@@ -212,8 +237,10 @@ static bool bridgeDrvXfer(uint8_t rhport, uint8_t ep_addr, xfer_result_t result,
   int const ep = epIndex(ep_addr);
   if (ep < 0) return true;
 
-  // Not armed as far as the main loop knows (cancelled by a stall, or a
-  // completion that outlived its generation): nothing to record.
+  // Not armed as far as the main loop knows (forgotten after a hardware
+  // generation change): nothing to record. A transfer armed under an older
+  // link generation is still recorded here; the generation in the tag makes
+  // the main loop drop it.
   uint32_t const tag = g_armTag[ep];
   if (!(tag & TAG_VALID)) return true;
 
@@ -312,15 +339,48 @@ void bridgeUsbInit(void)
 // ---------------------------------------------------------------------------
 
 bool bridgeUsbConfigured(void) { return g_configured; }
-uint32_t bridgeUsbGeneration(void) { return g_gen; }
+uint32_t bridgeUsbHwGeneration(void) { return g_hwGen; }
+uint32_t bridgeUsbLinkGeneration(void) { return g_linkGen; }
 uint32_t bridgeUsbSessionCount(void) { return g_sessions; }
-uint32_t bridgeUsbInputs(void) { return g_inputs; }
+bool bridgeUsbSequenceSuspect(void) { return g_seqSuspect != 0; }
+uint32_t bridgeUsbSeqErrorCount(void) { return g_seqErrors; }
 
-void bridgeUsbInputsClear(uint32_t mask)
+void bridgeUsbSeqErrorPoll(void)
 {
-  uint32_t irq = save_and_disable_interrupts();
-  g_inputs = g_inputs & ~mask;
-  restore_interrupts(irq);
+  // Plain register reads and clears, no USB.mutex: write-1-to-clear fields only.
+  bool seen = false;
+#if PICO_RP2350
+  uint32_t const rx = usb_hw->ep_rx_error;
+  if (rx)
+  {
+    usb_hw->ep_rx_error = rx; // write back to clear
+    // SEQ bit of endpoint n is bit 2n+1
+    if (rx & (1u << (2 * (g_epOut & 0x0F) + 1))) seen = true;
+  }
+  if (usb_hw->sie_status & USB_SIE_STATUS_DATA_SEQ_ERROR_BITS)
+    usb_hw->sie_status = USB_SIE_STATUS_DATA_SEQ_ERROR_BITS;
+#else
+  // This chip has no per-endpoint error register: the bit covers every endpoint.
+  if (usb_hw->sie_status & USB_SIE_STATUS_DATA_SEQ_ERROR_BITS)
+  {
+    usb_hw->sie_status = USB_SIE_STATUS_DATA_SEQ_ERROR_BITS;
+    seen = true;
+  }
+#endif
+  if (!seen) return;
+
+  uint32_t const count = g_seqErrors + 1;
+  g_seqErrors = count;
+
+  static uint32_t lastLog = 0;
+  static bool logged = false;
+  uint32_t const now = millis();
+  if (!logged || (uint32_t)(now - lastLog) >= 1000)
+  {
+    logged = true;
+    lastLog = now;
+    logmsg("ChopWerk bridge USB: sequence error on bulk OUT, total ", (int)count);
+  }
 }
 
 void bridgeUsbAbortRequest(BridgeAbortReason reason)
@@ -392,9 +452,9 @@ BridgeUsbResult bridgeUsbArm(int ep, void *buf, uint16_t len, uint32_t gen)
   uint32_t irq;
   if (!stackEnter(&irq)) return BRIDGE_USB_RETRY;
 
-  if (g_gen != gen || (g_armTag[ep] & TAG_VALID))
+  if (g_linkGen != gen || (g_armTag[ep] & TAG_VALID))
   {
-    // Generation moved on (the caller will notice and drop), or the caller
+    // Link generation moved on (the caller will notice), or the caller
     // tried to arm an armed endpoint. Never arm: design F19.
     stackLeave(irq);
     return BRIDGE_USB_RETRY;
@@ -423,7 +483,7 @@ bool bridgeUsbTakeCompletion(int ep, BridgeCompletion *out)
   {
     g_rec[ep] = 0;
     g_armTag[ep] = 0;
-    if (((rec >> 16) & GEN_MASK) == (g_gen & GEN_MASK))
+    if (((rec >> 16) & GEN_MASK) == (g_linkGen & GEN_MASK))
     {
       out->bytes = rec & 0xFFFF;
       out->failed = (rec & REC_FAILED) != 0;
@@ -432,37 +492,6 @@ bool bridgeUsbTakeCompletion(int ep, BridgeCompletion *out)
   }
   restore_interrupts(irq);
   return ok;
-}
-
-bool bridgeUsbEnsureStalled(uint32_t gen)
-{
-  uint32_t irq;
-  if (!stackEnter(&irq)) return false;
-
-  // A Bulk-Only Reset (which bumps the generation) may have arrived, and the
-  // host may already have cleared both halts, since the caller last looked.
-  // Stalling now would undo the host's reset recovery.
-  if (g_gen != gen)
-  {
-    stackLeave(irq);
-    return false;
-  }
-
-  bool did = false;
-  uint8_t const addrs[2] = {g_epOut, g_epIn};
-  for (int ep = 0; ep < 2; ep++)
-  {
-    if (!usbd_edpt_stalled(0, addrs[ep]))
-    {
-      usbd_edpt_stall(0, addrs[ep]);
-      g_armTag[ep] = 0;
-      g_rec[ep] = 0;
-      did = true;
-    }
-  }
-
-  stackLeave(irq);
-  return did;
 }
 
 #endif // CHOPWERK_BRIDGE

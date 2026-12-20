@@ -35,7 +35,7 @@
 enum BridgeAbortReason : uint8_t
 {
   BRIDGE_ABORT_NONE = 0,
-  BRIDGE_ABORT_HOST_RESET,       // Bulk-Only Reset
+  BRIDGE_ABORT_HOST_RESET,       // LINK RESYNC request
   BRIDGE_ABORT_USB_UNCONFIGURED, // bus reset or deconfiguration
   BRIDGE_ABORT_USB_SUSPEND,      // cable pulled or host suspended
   BRIDGE_ABORT_DEADLINE,
@@ -57,7 +57,7 @@ enum BridgeBotState : uint8_t
   BRIDGE_BOT_DATA_IN,
   BRIDGE_BOT_STATUS,
   BRIDGE_BOT_HALTED,
-  BRIDGE_BOT_RESET_RECOVERY
+  BRIDGE_BOT_RESYNC
 };
 extern volatile BridgeBotState g_bridgeBotState;
 

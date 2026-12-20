@@ -24,7 +24,7 @@
 // protocol 0x50) with one bulk IN and one bulk OUT endpoint, as a TinyUSB
 // application class driver. This layer only records what the stack tells it
 // (see the context rule in ChopWerk_bridge_usb.cpp) and offers guarded
-// arm/stall calls to the BOT state machine in ChopWerk_bridge.cpp.
+// arm calls to the BOT state machine in ChopWerk_bridge.cpp.
 // Everything here except bridgeUsbInit() is for the main loop only.
 
 #pragma once
@@ -38,21 +38,6 @@
 // Endpoint index used by the arm/take calls
 enum { BRIDGE_EP_OUT = 0, BRIDGE_EP_IN = 1 };
 
-// Inputs recorded by the USB callbacks and consumed by the state machine.
-// Level bits, not events: the state machine clears the ones it has acted on.
-enum : uint32_t
-{
-  // A Bulk-Only Reset class request was received (both endpoints were stalled
-  // by the callback, the generation was bumped). Cleared by the state machine
-  // when it enters RESET_RECOVERY.
-  BRIDGE_IN_BOT_RESET   = 1u << 0,
-  // CLEAR_FEATURE(ENDPOINT_HALT) was forwarded for the bulk OUT / IN endpoint
-  // (the stack has already cleared its stall by the time this is recorded).
-  // Wiped by a Bulk-Only Reset so only clears that follow the reset count.
-  BRIDGE_IN_OUT_CLEARED = 1u << 1,
-  BRIDGE_IN_IN_CLEARED  = 1u << 2,
-};
-
 // Register the interface and endpoints and re-enumerate. Once per boot, from
 // bridgeInit(). Drops an open console for about half a second.
 void bridgeUsbInit(void);
@@ -61,15 +46,25 @@ void bridgeUsbInit(void);
 // deconfiguration.
 bool bridgeUsbConfigured(void);
 
-// Bumped by every callback that invalidates in-flight transfers: interface
-// opened, bus reset / deconfiguration, Bulk-Only Reset.
-uint32_t bridgeUsbGeneration(void);
+// Hardware generation: the stack tore the endpoints down (bus reset,
+// deconfiguration, interface opened); armed transfers no longer exist.
+uint32_t bridgeUsbHwGeneration(void);
+
+// Link generation: also bumped by LINK RESYNC; transfers armed under an older
+// link generation still exist and will complete, and their completions are dropped.
+uint32_t bridgeUsbLinkGeneration(void);
 
 // Counts opens of the interface (each new configuration by a host)
 uint32_t bridgeUsbSessionCount(void);
 
-uint32_t bridgeUsbInputs(void);
-void bridgeUsbInputsClear(uint32_t mask);
+// True once the host has sent clear-halt or set-halt on a bulk endpoint in this
+// USB session (the stack changed the endpoint; packet sequence is suspect).
+bool bridgeUsbSequenceSuspect(void);
+
+// Bulk OUT data-sequence errors seen so far. The poll watches the controller's
+// error bits (main loop only) and logs at most once per second.
+void bridgeUsbSeqErrorPoll(void);
+uint32_t bridgeUsbSeqErrorCount(void);
 
 // Abort reason: written by callbacks (and by the main loop for the watchdog),
 // taken (read and cleared) by the main loop.
@@ -80,8 +75,8 @@ BridgeAbortReason bridgeUsbAbortTake(void);
 // stop). Read-only for them; only bridgeUsbAbortTake() clears it.
 const volatile uint32_t *bridgeUsbAbortWord(void);
 
-// The main loop calls this after it observes a generation change: forgets
-// every armed transfer and every completion record.
+// The main loop calls this after it observes a hardware generation change:
+// forgets every armed transfer and every completion record.
 void bridgeUsbDropArmed(void);
 
 // True while a transfer is armed on this endpoint, or has completed and the
@@ -96,7 +91,7 @@ enum BridgeUsbResult
 };
 
 // Arm one transfer (len <= 65535; the caller keeps it <= 65472). The endpoint
-// must not be armed. gen is the generation the caller last observed.
+// must not be armed. gen is the caller's copy of the link generation.
 BridgeUsbResult bridgeUsbArm(int ep, void *buf, uint16_t len, uint32_t gen);
 
 struct BridgeCompletion
@@ -106,13 +101,8 @@ struct BridgeCompletion
 };
 
 // Take the completion of the armed transfer. Returns false if there is none,
-// or it belongs to an older generation (then it is dropped and the arm is
+// or it belongs to an older link generation (then it is dropped and the arm is
 // forgotten). After a true return the endpoint is no longer armed.
 bool bridgeUsbTakeCompletion(int ep, BridgeCompletion *out);
-
-// Stall both bulk endpoints that are not already stalled. A stall cancels an
-// armed transfer, so the arm bookkeeping is forgotten for stalled endpoints.
-// Returns true if at least one endpoint was stalled by this call.
-bool bridgeUsbEnsureStalled(uint32_t gen);
 
 #endif // CHOPWERK_BRIDGE

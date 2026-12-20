@@ -86,8 +86,8 @@ static_assert(sizeof(scsiDev.data) >= 65536, "bridge data buffer is scsiDev.data
 //
 // Allowed transitions as implemented:
 //
-//   from \ to        UNCONF IDLE DATA_OUT EXEC ABORT DATA_IN STATUS HALTED RECOV
-//   UNCONFIGURED       .     x      .      .     .      .      .      .     .
+//   from \ to        UNCONF IDLE DATA_OUT EXEC ABORT DATA_IN STATUS HALTED RESYNC
+//   UNCONFIGURED       .     .      .      .     .      .      .      .     x
 //   IDLE               x     .      x      x     .      .      .      x     x
 //   DATA_OUT           x     .      .      x     .      .      x      x     x
 //   EXECUTE            .     .      .      .     x      x      x      .     .
@@ -95,47 +95,48 @@ static_assert(sizeof(scsiDev.data) >= 65536, "bridge data buffer is scsiDev.data
 //   DATA_IN            x     .      .      .     .      .      x      x     x
 //   STATUS             x     x      .      .     .      .      .      x     x
 //   HALTED             x     .      .      .     .      .      .      .     x
-//   RESET_RECOVERY     x     x      .      .     .      .      .      .     .
+//   RESYNC             x     .      x      x     .      .      .      x     .
 //
 // From the design table: everything except the HALTED column of DATA_OUT,
 // DATA_IN and STATUS. Those three edges are an addition (see report): the
-// stack refusing to arm a transfer, or a clear-halt arriving on an armed
-// endpoint, must be able to end in a state the host can recover from.
-// EXECUTE reaches UNCONFIGURED / RESET_RECOVERY only through ABORTING.
+// stack refusing to arm a transfer, or a transfer that completed failed, must
+// be able to end in a state the host can recover from (LINK RESYNC).
+// EXECUTE reaches UNCONFIGURED / RESYNC only through ABORTING. A new USB
+// session starts in RESYNC, not IDLE.
 //
 // Inputs recorded by callbacks (ChopWerk_bridge_usb.cpp) and consumed here:
 //  - "configured" (level): false -> UNCONFIGURED.
-//  - BRIDGE_IN_BOT_RESET (level, cleared on entry to RESET_RECOVERY): a
-//    Bulk-Only Reset was received; the callback already stalled both endpoints.
-//  - BRIDGE_IN_OUT_CLEARED / BRIDGE_IN_IN_CLEARED (levels): a clear-halt was
-//    forwarded for that endpoint. In RESET_RECOVERY, both set -> IDLE. In
-//    HALTED they are consumed (the callback re-stalled). Elsewhere a clear on
-//    an armed endpoint is a protocol violation -> HALTED, otherwise ignored.
+//  - link generation: when it moves (LINK RESYNC request, or a new session)
+//    the machine goes to RESYNC, through ABORTING if a command is executing.
+//    Transfers armed before the request are not cancelled; their completions
+//    are dropped by generation.
+//  - hardware generation: when it changes the armed transfers and completion
+//    records are forgotten (the stack has torn the endpoints down).
 //  - abort reason (taken once per pass): only acted on in EXECUTE.
-//  - generation: when it changes the armed transfers and completion records
-//    are forgotten (they belong to endpoints the stack has reset or stalled).
+//  - sequence suspect (level): the host sent clear-halt or set-halt on a bulk
+//    endpoint; logged only, once per USB session.
 // ---------------------------------------------------------------------------
 
 volatile BridgeBotState g_bridgeBotState = BRIDGE_BOT_UNCONFIGURED;
 
 #define B(s) (1u << (s))
 static const uint16_t kAllowed[9] = {
-  /* UNCONFIGURED   */ B(BRIDGE_BOT_IDLE),
-  /* IDLE           */ B(BRIDGE_BOT_DATA_OUT) | B(BRIDGE_BOT_EXECUTE) | B(BRIDGE_BOT_HALTED) | B(BRIDGE_BOT_UNCONFIGURED) | B(BRIDGE_BOT_RESET_RECOVERY),
-  /* DATA_OUT       */ B(BRIDGE_BOT_EXECUTE) | B(BRIDGE_BOT_STATUS) | B(BRIDGE_BOT_HALTED) | B(BRIDGE_BOT_UNCONFIGURED) | B(BRIDGE_BOT_RESET_RECOVERY),
+  /* UNCONFIGURED   */ B(BRIDGE_BOT_RESYNC),
+  /* IDLE           */ B(BRIDGE_BOT_DATA_OUT) | B(BRIDGE_BOT_EXECUTE) | B(BRIDGE_BOT_HALTED) | B(BRIDGE_BOT_UNCONFIGURED) | B(BRIDGE_BOT_RESYNC),
+  /* DATA_OUT       */ B(BRIDGE_BOT_EXECUTE) | B(BRIDGE_BOT_STATUS) | B(BRIDGE_BOT_HALTED) | B(BRIDGE_BOT_UNCONFIGURED) | B(BRIDGE_BOT_RESYNC),
   /* EXECUTE        */ B(BRIDGE_BOT_DATA_IN) | B(BRIDGE_BOT_STATUS) | B(BRIDGE_BOT_ABORTING),
-  /* ABORTING       */ B(BRIDGE_BOT_STATUS) | B(BRIDGE_BOT_RESET_RECOVERY) | B(BRIDGE_BOT_UNCONFIGURED),
-  /* DATA_IN        */ B(BRIDGE_BOT_STATUS) | B(BRIDGE_BOT_HALTED) | B(BRIDGE_BOT_UNCONFIGURED) | B(BRIDGE_BOT_RESET_RECOVERY),
-  /* STATUS         */ B(BRIDGE_BOT_IDLE) | B(BRIDGE_BOT_HALTED) | B(BRIDGE_BOT_UNCONFIGURED) | B(BRIDGE_BOT_RESET_RECOVERY),
-  /* HALTED         */ B(BRIDGE_BOT_RESET_RECOVERY) | B(BRIDGE_BOT_UNCONFIGURED),
-  /* RESET_RECOVERY */ B(BRIDGE_BOT_IDLE) | B(BRIDGE_BOT_UNCONFIGURED),
+  /* ABORTING       */ B(BRIDGE_BOT_STATUS) | B(BRIDGE_BOT_RESYNC) | B(BRIDGE_BOT_UNCONFIGURED),
+  /* DATA_IN        */ B(BRIDGE_BOT_STATUS) | B(BRIDGE_BOT_HALTED) | B(BRIDGE_BOT_UNCONFIGURED) | B(BRIDGE_BOT_RESYNC),
+  /* STATUS         */ B(BRIDGE_BOT_IDLE) | B(BRIDGE_BOT_HALTED) | B(BRIDGE_BOT_UNCONFIGURED) | B(BRIDGE_BOT_RESYNC),
+  /* HALTED         */ B(BRIDGE_BOT_RESYNC) | B(BRIDGE_BOT_UNCONFIGURED),
+  /* RESYNC         */ B(BRIDGE_BOT_DATA_OUT) | B(BRIDGE_BOT_EXECUTE) | B(BRIDGE_BOT_HALTED) | B(BRIDGE_BOT_UNCONFIGURED),
 };
 
 static const char *botName(BridgeBotState s)
 {
   static const char *const names[9] = {
     "UNCONFIGURED", "IDLE", "DATA_OUT", "EXECUTE", "ABORTING",
-    "DATA_IN", "STATUS", "HALTED", "RESET_RECOVERY"
+    "DATA_IN", "STATUS", "HALTED", "RESYNC"
   };
   return ((unsigned)s < 9) ? names[s] : "?";
 }
@@ -161,10 +162,10 @@ static bool botGo(BridgeBotState to, const char *why)
 
   if (to == BRIDGE_BOT_HALTED)
     logmsg("ChopWerk bridge BOT: HALTED from ", botName(from), ": ", why);
-  else if (to == BRIDGE_BOT_RESET_RECOVERY)
-    logmsg("ChopWerk bridge BOT: RESET_RECOVERY entered from ", botName(from), ": ", why);
-  else if (from == BRIDGE_BOT_RESET_RECOVERY)
-    logmsg("ChopWerk bridge BOT: RESET_RECOVERY left to ", botName(to), ": ", why);
+  else if (to == BRIDGE_BOT_RESYNC)
+    logmsg("ChopWerk bridge BOT: RESYNC entered from ", botName(from), ": ", why);
+  else if (from == BRIDGE_BOT_RESYNC)
+    logmsg("ChopWerk bridge BOT: RESYNC left to ", botName(to), ": ", why);
   else
     dbgmsg("ChopWerk bridge BOT: ", botName(from), " -> ", botName(to), " (", why, ")");
   return true;
@@ -249,7 +250,11 @@ static void targetTypesForget(const char *why)
 static uint8_t g_cbw[64] __attribute__((aligned(4)));
 static uint8_t g_csw[16] __attribute__((aligned(4)));
 
-static uint32_t g_loopGen = 0;
+static uint32_t g_loopHwGen = 0;
+static uint32_t g_loopLinkGen = 0;
+// Bytes and transfers thrown away since entry to RESYNC; reset on every entry.
+static uint32_t g_resyncDiscardXfers = 0;
+static uint32_t g_resyncDiscardBytes = 0;
 static BridgeAbortReason g_abortReason = BRIDGE_ABORT_NONE;
 
 static uint32_t le32(const uint8_t *p)
@@ -467,7 +472,7 @@ static void bridgeRunCommand(uint8_t target, const uint8_t *cdb, uint8_t cdbLen,
   }
 
   // Start from a clean abort word, then look at the level inputs. The USB
-  // callbacks set the level (configured / BOT reset input) BEFORE the abort
+  // callbacks set the level (configured / link generation) BEFORE the abort
   // word, so an event is seen either by the levels below or by the word the
   // handshake loops watch; none is lost between the take and the first select.
   bridgeUsbAbortTake();
@@ -477,9 +482,9 @@ static void bridgeRunCommand(uint8_t target, const uint8_t *cdb, uint8_t cdbLen,
     cmdUnwind(r, BRIDGE_ABORT_USB_UNCONFIGURED, ASCQ_ABORTED_BY_HOST, "usb deconfigured before select");
     return;
   }
-  if (bridgeUsbInputs() & BRIDGE_IN_BOT_RESET)
+  if (bridgeUsbLinkGeneration() != g_loopLinkGen)
   {
-    cmdUnwind(r, BRIDGE_ABORT_HOST_RESET, ASCQ_ABORTED_BY_HOST, "bulk-only reset before select");
+    cmdUnwind(r, BRIDGE_ABORT_HOST_RESET, ASCQ_ABORTED_BY_HOST, "link resync before select");
     return;
   }
 
@@ -680,7 +685,7 @@ static void bridgeRunCommand(uint8_t target, const uint8_t *cdb, uint8_t cdbLen,
 }
 
 // ---------------------------------------------------------------------------
-// Unwind (design 4.6 steps 1-5). Runs from ABORTING and from RESET_RECOVERY.
+// Unwind (design 4.6 steps 1-5). Runs from ABORTING and from RESYNC.
 // Ignores the abort word: it is the abort. It keeps answering REQ while the
 // target keeps asking, within BRIDGE_UNWIND_PHASE_US per REQ and
 // BRIDGE_UNWIND_TOTAL_US / BRIDGE_UNWIND_MAX_BYTES overall, then lets go of
@@ -993,13 +998,32 @@ static bool botExecute(void)
 // Arm a transfer; a refusal by the stack halts the endpoints.
 static bool botArm(int ep, void *buf, uint16_t len)
 {
-  BridgeUsbResult r = bridgeUsbArm(ep, buf, len, g_loopGen);
+  BridgeUsbResult r = bridgeUsbArm(ep, buf, len, g_loopLinkGen);
   if (r == BRIDGE_USB_FAIL)
   {
     botGo(BRIDGE_BOT_HALTED, "usb stack refused to arm a transfer");
     return true;
   }
   return r == BRIDGE_USB_OK;
+}
+
+// The validity checks of a CBW, without side effects or logging
+static bool botCbwWellFormed(const BridgeCompletion &c)
+{
+  if (c.failed || c.bytes != CBW_LEN)
+    return false;
+  if (le32(g_cbw) != CBW_SIGNATURE)
+    return false;
+  uint8_t const cdbLen = g_cbw[14];
+  if (cdbLen < 1 || cdbLen > 16)
+    return false;
+  return g_cbw[13] <= 7;
+}
+
+static void resyncCountersReset(void)
+{
+  g_resyncDiscardXfers = 0;
+  g_resyncDiscardBytes = 0;
 }
 
 static bool botAcceptCbw(const BridgeCompletion &c)
@@ -1063,12 +1087,14 @@ static bool botStep(void)
 {
   BridgeBotState st = g_bridgeBotState;
 
-  // The stack has reset or stalled our endpoints since we last looked:
-  // everything we believed armed is gone.
-  uint32_t gen = bridgeUsbGeneration();
-  if (gen != g_loopGen)
+  uint32_t const linkGen = bridgeUsbLinkGeneration();
+
+  // The stack has torn down our endpoints since we last looked: everything we
+  // believed armed is gone. The link generation is left alone here.
+  uint32_t const hwGen = bridgeUsbHwGeneration();
+  if (hwGen != g_loopHwGen)
   {
-    g_loopGen = gen;
+    g_loopHwGen = hwGen;
     bridgeUsbDropArmed();
     return true;
   }
@@ -1092,41 +1118,32 @@ static bool botStep(void)
     }
     return botGo(BRIDGE_BOT_UNCONFIGURED, "usb deconfigured");
   }
-  if (configured && st == BRIDGE_BOT_UNCONFIGURED) return botGo(BRIDGE_BOT_IDLE, "usb configured");
-
-  uint32_t const in = bridgeUsbInputs();
-
-  if (configured && (in & BRIDGE_IN_BOT_RESET) && st != BRIDGE_BOT_ABORTING)
+  if (configured && st == BRIDGE_BOT_UNCONFIGURED)
   {
-    if (st == BRIDGE_BOT_EXECUTE)
-    {
-      return botEnterAborting(BRIDGE_ABORT_HOST_RESET, "bulk-only reset");
-    }
-    if (st == BRIDGE_BOT_RESET_RECOVERY)
-    {
-      bridgeUsbInputsClear(BRIDGE_IN_BOT_RESET);
-      logmsg("ChopWerk bridge BOT: Bulk-Only Reset again during RESET_RECOVERY, waiting for clear-halts");
-      return true;
-    }
-    // State first, flag second: the clear-halt callback re-stalls an endpoint
-    // when it sees HALTED with no reset flag, so the flag must outlive HALTED.
-    botGo(BRIDGE_BOT_RESET_RECOVERY, "bulk-only reset");
-    bridgeUsbInputsClear(BRIDGE_IN_BOT_RESET);
-    return true;
+    // A new USB session starts in RESYNC, so the first thing accepted is a
+    // well-formed CBW and anything else is discarded.
+    g_loopLinkGen = linkGen;
+    resyncCountersReset();
+    return botGo(BRIDGE_BOT_RESYNC, "usb configured");
   }
 
-  uint32_t const cleared = in & (BRIDGE_IN_OUT_CLEARED | BRIDGE_IN_IN_CLEARED);
-  if (cleared && st != BRIDGE_BOT_RESET_RECOVERY && st != BRIDGE_BOT_ABORTING)
+  if (configured && linkGen != g_loopLinkGen && st != BRIDGE_BOT_ABORTING)
   {
-    bridgeUsbInputsClear(cleared);
-    if (st == BRIDGE_BOT_HALTED)
-      return true; // the callback has already stalled the endpoint again
-    bool const armedClear = ((cleared & BRIDGE_IN_OUT_CLEARED) && bridgeUsbArmed(BRIDGE_EP_OUT)) ||
-                            ((cleared & BRIDGE_IN_IN_CLEARED) && bridgeUsbArmed(BRIDGE_EP_IN));
-    if (armedClear)
-      return botGo(BRIDGE_BOT_HALTED, "clear-halt on an armed endpoint without a Bulk-Only Reset");
-    dbgmsg("ChopWerk bridge BOT: clear-halt ignored in ", botName(st));
-    return true;
+    if (st == BRIDGE_BOT_EXECUTE)
+      return botEnterAborting(BRIDGE_ABORT_HOST_RESET, "link resync");
+    if (st == BRIDGE_BOT_RESYNC)
+    {
+      g_loopLinkGen = linkGen;
+      logmsg("ChopWerk bridge BOT: LINK RESYNC again during RESYNC");
+      return true;
+    }
+    logmsg("ChopWerk bridge BOT: LINK RESYNC in ", botName(st), ", OUT transfer ",
+           bridgeUsbArmed(BRIDGE_EP_OUT) ? "armed" : "not armed", ", IN transfer ",
+           bridgeUsbArmed(BRIDGE_EP_IN) ? "armed" : "not armed");
+    botUnwindScsi(); // cheap when no target is connected
+    g_loopLinkGen = linkGen;
+    resyncCountersReset();
+    return botGo(BRIDGE_BOT_RESYNC, "link resync");
   }
 
   BridgeCompletion c;
@@ -1194,10 +1211,11 @@ static bool botStep(void)
       }
       if (!configured)
         return botGo(BRIDGE_BOT_UNCONFIGURED, "abort: usb deconfigured");
-      if (in & BRIDGE_IN_BOT_RESET)
+      if (linkGen != g_loopLinkGen)
       {
-        bridgeUsbInputsClear(BRIDGE_IN_BOT_RESET);
-        return botGo(BRIDGE_BOT_RESET_RECOVERY, "abort: bulk-only reset");
+        g_loopLinkGen = linkGen;
+        resyncCountersReset();
+        return botGo(BRIDGE_BOT_RESYNC, "abort: link resync");
       }
       botFail(g_abortAscq);
       return botGo(BRIDGE_BOT_STATUS, abortName(g_abortReason));
@@ -1239,18 +1257,30 @@ static bool botStep(void)
       return false;
 
     case BRIDGE_BOT_HALTED:
-      // Keep both endpoints stalled until a Bulk-Only Reset arrives. The state
-      // is the only memory: stalled-ness is read back from the stack, so a
-      // stall that had to be postponed is simply retried on the next pass.
-      return bridgeUsbEnsureStalled(g_loopGen);
+      // Nothing is armed and nothing is stalled; the host's command times out
+      // and it sends LINK RESYNC.
+      return false;
 
-    case BRIDGE_BOT_RESET_RECOVERY:
-      if ((in & (BRIDGE_IN_OUT_CLEARED | BRIDGE_IN_IN_CLEARED)) == (BRIDGE_IN_OUT_CLEARED | BRIDGE_IN_IN_CLEARED))
+    case BRIDGE_BOT_RESYNC:
+      // A transfer armed before the request is completed by the host's flush
+      // byte and dropped by generation inside bridgeUsbTakeCompletion, so it
+      // never reaches this code. An IN transfer left armed is collected by the
+      // host and its completion is dropped the same way when STATUS / DATA_IN
+      // next call bridgeUsbTakeCompletion. Nothing is ever armed on IN here.
+      if (bridgeUsbTakeCompletion(BRIDGE_EP_OUT, &c))
       {
-        bridgeUsbInputsClear(BRIDGE_IN_OUT_CLEARED | BRIDGE_IN_IN_CLEARED);
-        botUnwindScsi();
-        return botGo(BRIDGE_BOT_IDLE, "both endpoints cleared");
+        if (botCbwWellFormed(c))
+        {
+          logmsg("ChopWerk bridge BOT: RESYNC done, discarded ", (int)g_resyncDiscardXfers, " transfers, ",
+                 (int)g_resyncDiscardBytes, " bytes");
+          return botAcceptCbw(c);
+        }
+        g_resyncDiscardXfers++;
+        g_resyncDiscardBytes += c.bytes;
+        return true;
       }
+      if (!bridgeUsbArmed(BRIDGE_EP_OUT))
+        return botArm(BRIDGE_EP_OUT, g_cbw, sizeof(g_cbw));
       return false;
   }
   return false;
@@ -1258,6 +1288,8 @@ static bool botStep(void)
 
 static void botPoll(void)
 {
+  bridgeUsbSeqErrorPoll();
+
   // Bounded: a pass never blocks, and does at most this many steps.
   for (int i = 0; i < 8; i++)
   {
@@ -1318,6 +1350,12 @@ void bridgeMainLoop(void)
     last_sessions = sessions;
     targetTypesForget("new USB session");
   }
+
+  static bool seqSuspectLogged = false;
+  bool const suspect = bridgeUsbSequenceSuspect();
+  if (suspect && !seqSuspectLogged)
+    logmsg("ChopWerk bridge USB: host sent clear-halt or set-halt on a bulk endpoint; packet sequence is suspect until the next USB session");
+  seqSuspectLogged = suspect;
 
   if (g_bridgeInitialised)
     botPoll();
