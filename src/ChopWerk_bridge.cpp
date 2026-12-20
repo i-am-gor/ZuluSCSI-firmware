@@ -47,7 +47,10 @@
 #define CSW_STATUS_GOOD 0
 #define CSW_STATUS_FAILED 1
 
-// Bridge sense (design 4.3): key ABORTED COMMAND, vendor ASC 0x80, ASCQ below
+// Bridge sense (design 4.3): key ABORTED COMMAND, vendor ASC 0x80, ASCQ below.
+// Bytes 8..11 are always "CWBR" (the mark of bridge sense); when the target
+// ended the command with a status other than GOOD or CHECK CONDITION, that
+// status byte is in the information field (byte 6) with the valid bit set.
 #define SENSE_KEY_ABORTED_COMMAND 0x0B
 #define SENSE_ASC_BRIDGE 0x80
 #define ASCQ_ABORTED_BY_HOST 0x05
@@ -60,6 +63,9 @@
 #define ASCQ_BUS_FREE 0x09
 #define ASCQ_TARGET_STUCK 0x0A
 #define ASCQ_PROTOCOL 0x0B // addition to the design's table: unexpected phase or message from the target
+#define ASCQ_TARGET_STATUS 0x0C // target ended the command with a status other than GOOD or CHECK CONDITION
+// Contract revision, same value as BRIDGE_CONTRACT_REVISION in ChopWerk_bridge_usb.cpp
+#define BRIDGE_CONTRACT_REVISION_REPLY 3
 
 // Whole-command deadline including selection (design 4.4 item 6). Fixed: a
 // bridge board runs without an SD card, so there is no ini key. Below the Mac's 5 s.
@@ -214,6 +220,12 @@ static void inStepToZlp(void)
 // is never used). Cleared when read, or when another command to that ID that
 // is not REQUEST SENSE is accepted.
 static uint8_t g_senseAscq[8];
+// The target's SCSI status byte for ASCQ_TARGET_STATUS, per target ID; 0 for every other bridge sense
+static uint8_t g_senseInfo[8];
+
+// Non-GOOD SCSI statuses seen from targets, for the bench log
+static uint32_t g_statusCheckCount, g_statusOtherCount;
+static uint32_t g_statusLogMs = 0;
 
 // Counters reported by GET BUS STATUS. The yield count counts "bus busy" and "yielded".
 static uint32_t g_yieldCount = 0;
@@ -267,24 +279,28 @@ static void putLe32(uint8_t *p, uint32_t v)
   p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24;
 }
 
-static void fillSense(uint8_t key, uint8_t asc, uint8_t ascq)
+static void fillSense(uint8_t key, uint8_t asc, uint8_t ascq, uint8_t info)
 {
   uint8_t *d = scsiDev.data;
   memset(d, 0, 18);
-  d[0] = 0x70;
+  d[0] = info ? 0xF0 : 0x70; // valid bit only when the information field is set
   d[2] = key;
+  d[6] = info;
   d[7] = 10;
+  d[8] = 'C'; d[9] = 'W'; d[10] = 'B'; d[11] = 'R'; // mark of bridge sense
   d[12] = asc;
   d[13] = ascq;
 }
 
 // Fail the current command: CSW failed, full residue, pending sense for its target
+// (a target's own CHECK CONDITION is not made here; see botRunOnBus)
 static void botFail(uint8_t ascq)
 {
   cmd.status = CSW_STATUS_FAILED;
   cmd.residue = cmd.length;
   cmd.inCount = 0;
   g_senseAscq[cmd.lun & 7] = ascq;
+  g_senseInfo[cmd.lun & 7] = 0;
 }
 
 static uint8_t abortAscq(BridgeAbortReason r)
@@ -858,7 +874,7 @@ static bool botRunOnBus(void)
   if (r.outcome == CMD_DONE)
   {
     uint32_t const moved = out ? r.dataOut : r.dataIn;
-    cmd.status = CSW_STATUS_GOOD;
+    cmd.status = CSW_STATUS_GOOD; // the SCSI status decides below
     cmd.inCount = r.dataIn;
     cmd.residue = cmd.length - moved;
     if (op == 0x12 && r.dataIn > 0 && !(g_inquiryLogged & (1u << id)))
@@ -871,6 +887,35 @@ static bool botRunOnBus(void)
     {
       g_largestTransfer = moved;
       logmsg("ChopWerk bridge: largest transfer so far ", moved, " bytes, opcode ", (int)op, out ? " OUT" : " IN", ", ", ms, " ms");
+    }
+
+    if (r.haveStatus && (r.scsiStatus & 0x3E) != 0x00)
+    {
+      uint32_t const nowMs = millis();
+      if ((r.scsiStatus & 0x3E) == 0x02)
+        g_statusCheckCount++;
+      else
+        g_statusOtherCount++;
+      if (g_statusLogMs == 0 || (uint32_t)(nowMs - g_statusLogMs) >= 1000)
+      {
+        g_statusLogMs = nowMs ? nowMs : 1;
+        logmsg("ChopWerk bridge: target ", (int)id, " opcode ", (int)op, " ended with scsi status ", (int)r.scsiStatus,
+               " (check condition total ", g_statusCheckCount, ", other ", g_statusOtherCount, ")");
+      }
+
+      if ((r.scsiStatus & 0x3E) == 0x02)
+      {
+        // CHECK CONDITION: CSW failed, but no bridge sense (g_senseAscq stays 0),
+        // so the host's REQUEST SENSE goes to the target, which holds the sense data.
+        // inCount and residue stay as computed above.
+        cmd.status = CSW_STATUS_FAILED;
+      }
+      else
+      {
+        // BUSY, RESERVATION CONFLICT, ...: bridge sense, with the status byte in it
+        botFail(ASCQ_TARGET_STATUS);
+        g_senseInfo[id] = r.scsiStatus;
+      }
     }
     return false;
   }
@@ -923,6 +968,7 @@ static bool botExecute(void)
     d[0] = busHoldRefresh() ? 0x01 : 0x00; // bit 0 busy-while-idle; bit 1 comes in a later step
     uint32_t rst = scsiHostPhyRstSeenCount();
     d[1] = (rst > 255) ? 255 : rst;
+    d[2] = BRIDGE_CONTRACT_REVISION_REPLY; // contract revision, same value as the LINK RESYNC reply
     putLe32(d + 4, g_yieldCount);
     cmd.inCount = (cmd.length < 8) ? cmd.length : 8;
     return false;
@@ -937,8 +983,9 @@ static bool botExecute(void)
 
   if (op == 0x03 && inOk && g_senseAscq[id] != 0)
   {
-    fillSense(SENSE_KEY_ABORTED_COMMAND, SENSE_ASC_BRIDGE, g_senseAscq[id]);
+    fillSense(SENSE_KEY_ABORTED_COMMAND, SENSE_ASC_BRIDGE, g_senseAscq[id], g_senseInfo[id]);
     g_senseAscq[id] = 0;
+    g_senseInfo[id] = 0;
     cmd.inCount = (cmd.length < 18) ? cmd.length : 18;
     return false;
   }
@@ -1063,7 +1110,10 @@ static bool botAcceptCbw(const BridgeCompletion &c)
 
   // Pending sense is cleared by any other command to that ID
   if (cmd.cdb[0] != 0x03)
+  {
     g_senseAscq[lun] = 0;
+    g_senseInfo[lun] = 0;
+  }
 
   dbgmsg("ChopWerk bridge CBW tag ", cmd.tag, " LUN ", (int)lun, " CDB[0] ", cmd.cdb[0],
          " len ", cmd.length, cmd.dirIn ? " IN" : " OUT");

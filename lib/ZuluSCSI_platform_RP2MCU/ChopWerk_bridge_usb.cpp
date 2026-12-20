@@ -105,7 +105,10 @@ static bool g_usbInitialised = false;
 // ChopWerk class request: LINK RESYNC (device to host, 8 bytes reply). Only
 // changes software state; nothing is stalled or cancelled.
 #define BRIDGE_REQ_LINK_RESYNC     0xFD
-#define BRIDGE_CONTRACT_REVISION   2
+// Contract revision: 3 = SCSI CHECK CONDITION passed to the host as CSW failed;
+// bridge sense carries the CWBR mark. Same value as BRIDGE_CONTRACT_REVISION_REPLY
+// in ChopWerk_bridge.cpp (GET BUS STATUS byte 2).
+#define BRIDGE_CONTRACT_REVISION   3
 
 static int epIndex(uint8_t ep_addr)
 {
